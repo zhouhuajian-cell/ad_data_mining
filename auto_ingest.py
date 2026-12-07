@@ -311,93 +311,101 @@ def main():
                            for j in alljobs):
                         log("[自动打标] 有 TAG 任务在跑（全局串行），%s 本轮跳过" % project)
                     else:
-                        vlm = http_get("/api/vlm_status?warm=1")   # 主动触发 7B 加载；失败/非 7B 才跳过
-                        if vlm.get("required_7b") and not vlm.get("is_7b"):
-                            log("[自动打标] %s 跳过：VLM 非 7B（%s）" % (project, vlm.get("model")))
+                        # ⚠️ 先确认真有段要判定，再热加载 7B（2026-10-09 事故）：原来直接
+                        # /api/vlm_status?warm=1，即便本项目早就判完（待判=0）也会每轮把
+                        # 7B(10.5GB) 装上，与 YOLO/SigLIP 抢内存 → 反复 OOM 杀服务（用户见 502）。
+                        _pl = http_get("/api/clips/list?project=%s&has_vlm=2&mini=1&size=1"
+                                       % urllib_parse_quote(project))
+                        if int((_pl or {}).get("total") or 0) == 0:
+                            log("[自动打标] %s 无待判段，跳过（不加载 VLM）" % project)
                         else:
-                            # ① 帧级=检测：先把没有检测记录的帧检测掉
-                            r = http_post("/api/pipeline/run_ai_batch", {
-                                "project": project, "only_unprocessed": "1",
-                                "preset": "balanced", "detect_first": "1",
-                                "dino_enhance": "0", "clip_size": "30",
-                            }, timeout=600)
-                            pending = (r or {}).get("pending") or 0
-                            if pending > 0:
-                                log("[自动打标] %s 提交帧检测任务（%d 帧待检测），本轮结束；"
-                                    "检测完成后下轮进入段级判定" % (project, pending))
+                            vlm = http_get("/api/vlm_status?warm=1")   # 主动触发 7B 加载；失败/非 7B 才跳过
+                            if vlm.get("required_7b") and not vlm.get("is_7b"):
+                                log("[自动打标] %s 跳过：VLM 非 7B（%s）" % (project, vlm.get("model")))
                             else:
-                                # ② 全部帧已有检测 → 组 Clip（幂等）→ 逐段接地 VLM 判定
-                                scan = http_post("/api/clips/scan", {"project": project, "clip_size": 30}, timeout=600)
-                                log("[自动打标] %s clips/scan: %s" % (project, json.dumps(scan, ensure_ascii=False)[:120]))
-                                judged, page = 0, 1
-                                budget = time.time() + 45 * 60
-                                _tot = int((scan or {}).get("count") or 0)
-                                # 进度写轻量状态文件：任务总览每 4 秒轮询一次，
-                                # 直接读 136MB 的 clips.json 会拖垮服务（缓存也救不了 —— 判定期间每段都改它）
-                                def _wr_judge(done_, total_, running_=True):
+                                # ① 帧级=检测：先把没有检测记录的帧检测掉
+                                r = http_post("/api/pipeline/run_ai_batch", {
+                                    "project": project, "only_unprocessed": "1",
+                                    "preset": "balanced", "detect_first": "1",
+                                    "dino_enhance": "0", "clip_size": "30",
+                                }, timeout=600)
+                                pending = (r or {}).get("pending") or 0
+                                if pending > 0:
+                                    log("[自动打标] %s 提交帧检测任务（%d 帧待检测），本轮结束；"
+                                        "检测完成后下轮进入段级判定" % (project, pending))
+                                else:
+                                    # ② 全部帧已有检测 → 组 Clip（幂等）→ 逐段接地 VLM 判定
+                                    scan = http_post("/api/clips/scan", {"project": project, "clip_size": 30}, timeout=600)
+                                    log("[自动打标] %s clips/scan: %s" % (project, json.dumps(scan, ensure_ascii=False)[:120]))
+                                    judged, page = 0, 1
+                                    budget = time.time() + 45 * 60
+                                    _tot = int((scan or {}).get("count") or 0)
+                                    # 进度写轻量状态文件：任务总览每 4 秒轮询一次，
+                                    # 直接读 136MB 的 clips.json 会拖垮服务（缓存也救不了 —— 判定期间每段都改它）
+                                    def _wr_judge(done_, total_, running_=True):
+                                        try:
+                                            save_json(JUDGE_STATUS_PATH, {
+                                                "project": project, "running": running_,
+                                                "done": int(done_), "total": int(total_),
+                                                "ts": time.time()})
+                                        except Exception:
+                                            pass
+                                    _prog = {}
+                                    try:
+                                        _prog = http_get("/api/clips/judge_progress?project=%s"
+                                                         % urllib_parse_quote(project), timeout=60) or {}
+                                    except Exception:
+                                        _prog = {}
+                                    _done0 = int(_prog.get("done") or 0)
+                                    _tot = int(_prog.get("total") or _tot or 0)
+                                    _wr_judge(_done0, _tot if _tot else 1)
+                                    while time.time() < budget:
+                                        if os.path.exists(JUDGE_STOP_PATH):
+                                            try:
+                                                with open(JUDGE_STOP_PATH, encoding="utf-8") as _f:
+                                                    _sp = (_f.read() or "").strip()
+                                            except Exception:
+                                                _sp = project
+                                            if (not _sp) or _sp == project:
+                                                log("[自动打标] %s 收到中止信号，停止判定" % project)
+                                                break
+                                        if pipeline_busy():
+                                            log("[自动打标] 管道变忙（新数据到达），本轮判定让路")
+                                            break
+                                        d = http_get("/api/clips/list?project=%s&page=%d&size=100&light=1"
+                                                     % (urllib_parse_quote(project), page), timeout=120)
+                                        items = (d or {}).get("items") or []
+                                        if not items:
+                                            break
+                                        todo = [c for c in items if not c.get("decision")]
+                                        for c in todo:
+                                            if time.time() > budget or pipeline_busy():
+                                                break
+                                            try:
+                                                _rr = http_post("/api/clips/analyze_single",
+                                                                {"project": project, "clip_id": c["clip_id"]},
+                                                                timeout=900)
+                                                # HTTP 200 但业务 code 可能是 500（判定失败）—— 必须查 code
+                                                if (_rr or {}).get("code") == 200:
+                                                    judged += 1
+                                                    _wr_judge(_done0 + judged, _tot if _tot else max(judged, 1))
+                                                else:
+                                                    log("[自动打标] 段判定未成功 %s: %s"
+                                                        % (c["clip_id"][:40], json.dumps(_rr, ensure_ascii=False)[:120]))
+                                            except Exception as e:
+                                                log("[自动打标] 段判定失败 %s: %s" % (c["clip_id"][:40], e))
+                                        if len(items) < 100:
+                                            break
+                                        page += 1
                                     try:
                                         save_json(JUDGE_STATUS_PATH, {
-                                            "project": project, "running": running_,
-                                            "done": int(done_), "total": int(total_),
+                                            "project": project, "running": False,
+                                            "done": _done0 + judged, "total": _tot if _tot else judged,
                                             "ts": time.time()})
                                     except Exception:
                                         pass
-                                _prog = {}
-                                try:
-                                    _prog = http_get("/api/clips/judge_progress?project=%s"
-                                                     % urllib_parse_quote(project), timeout=60) or {}
-                                except Exception:
-                                    _prog = {}
-                                _done0 = int(_prog.get("done") or 0)
-                                _tot = int(_prog.get("total") or _tot or 0)
-                                _wr_judge(_done0, _tot if _tot else 1)
-                                while time.time() < budget:
-                                    if os.path.exists(JUDGE_STOP_PATH):
-                                        try:
-                                            with open(JUDGE_STOP_PATH, encoding="utf-8") as _f:
-                                                _sp = (_f.read() or "").strip()
-                                        except Exception:
-                                            _sp = project
-                                        if (not _sp) or _sp == project:
-                                            log("[自动打标] %s 收到中止信号，停止判定" % project)
-                                            break
-                                    if pipeline_busy():
-                                        log("[自动打标] 管道变忙（新数据到达），本轮判定让路")
-                                        break
-                                    d = http_get("/api/clips/list?project=%s&page=%d&size=100&light=1"
-                                                 % (urllib_parse_quote(project), page), timeout=120)
-                                    items = (d or {}).get("items") or []
-                                    if not items:
-                                        break
-                                    todo = [c for c in items if not c.get("decision")]
-                                    for c in todo:
-                                        if time.time() > budget or pipeline_busy():
-                                            break
-                                        try:
-                                            _rr = http_post("/api/clips/analyze_single",
-                                                            {"project": project, "clip_id": c["clip_id"]},
-                                                            timeout=900)
-                                            # HTTP 200 但业务 code 可能是 500（判定失败）—— 必须查 code
-                                            if (_rr or {}).get("code") == 200:
-                                                judged += 1
-                                                _wr_judge(_done0 + judged, _tot if _tot else max(judged, 1))
-                                            else:
-                                                log("[自动打标] 段判定未成功 %s: %s"
-                                                    % (c["clip_id"][:40], json.dumps(_rr, ensure_ascii=False)[:120]))
-                                        except Exception as e:
-                                            log("[自动打标] 段判定失败 %s: %s" % (c["clip_id"][:40], e))
-                                    if len(items) < 100:
-                                        break
-                                    page += 1
-                                try:
-                                    save_json(JUDGE_STATUS_PATH, {
-                                        "project": project, "running": False,
-                                        "done": _done0 + judged, "total": _tot if _tot else judged,
-                                        "ts": time.time()})
-                                except Exception:
-                                    pass
-                                status["tag_submitted"] = {"project": project, "judged": judged}
-                                log("[自动打标] %s 本轮段级判定 %d 段" % (project, judged))
+                                    status["tag_submitted"] = {"project": project, "judged": judged}
+                                    log("[自动打标] %s 本轮段级判定 %d 段" % (project, judged))
                 except Exception as e:
                     status["errors"].append("打标提交失败 %s: %s" % (project, e))
                     log("[自动打标] 提交失败 %s: %s" % (project, e))

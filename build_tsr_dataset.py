@@ -359,6 +359,77 @@ def build_tt100k(rep, shards=30, per_img=2):
     print("  TT100K: %d 图 → %d 训练块" % (n_img, n_box))
 
 
+# GTSDB（German Traffic Sign Detection Benchmark，官方）43 细类 → 7 语义大类。
+# 数字 ClassID 不能走关键字规则，必须显式映射。口径与 RULES 一致：先特殊后一般。
+# ⚠️ 两个"归属"说明（可改）：① 11/12 是"优先"牌（前方路口优先/主干道），归 prohibition（regulatory）；
+#   ② 26 是"前方有信号灯"的**警告三角牌**（不是灯本体），归 warning，不给 signal。
+GT_CLASS2GROUP = {
+    0: "speed_limit", 1: "speed_limit", 2: "speed_limit", 3: "speed_limit", 4: "speed_limit",
+    5: "speed_limit", 6: "speed_limit", 7: "speed_limit", 8: "speed_limit", 32: "speed_limit",
+    9: "prohibition", 10: "prohibition", 11: "prohibition", 12: "prohibition", 13: "prohibition",
+    14: "prohibition", 15: "prohibition", 16: "prohibition", 17: "prohibition",
+    41: "prohibition", 42: "prohibition",
+    18: "warning", 19: "warning", 20: "warning", 21: "warning", 22: "warning", 23: "warning",
+    24: "warning", 25: "warning", 26: "warning", 27: "warning", 28: "warning", 29: "warning",
+    30: "warning", 31: "warning",
+    33: "mandatory", 34: "mandatory", 35: "mandatory", 36: "mandatory", 37: "mandatory",
+    38: "mandatory", 39: "mandatory", 40: "mandatory",
+}
+
+
+def build_gtsdb(rep, neg):
+    """GTSDB（官方欧洲标志检测基准）→ YOLO。gt.txt 每行: 文件名;x1;y1;x2;y2;ClassID。
+    官方划分：00000-00599 训练、00600-00899 测试 → 这里前者 train、后者 val。"""
+    import io
+    from PIL import Image
+    root = os.path.join(RAW, "GTSDB", "FullIJCNN2013")
+    gt = os.path.join(root, "gt.txt")
+    if not os.path.exists(gt):
+        print("  GTSDB: 缺 %s，跳过（先下 FullIJCNN2013.zip 解压到此）" % gt)
+        return
+    by_img = {}
+    for ln in open(gt, encoding="utf-8"):
+        p = ln.strip().split(";")
+        if len(p) < 6:
+            continue
+        try:
+            x1, y1, x2, y2 = map(float, p[1:5]); cid = int(p[5])
+        except ValueError:
+            continue
+        g = GT_CLASS2GROUP.get(cid)
+        if g is None:
+            rep["unmapped"].append("gtsdb:%d" % cid)
+            continue
+        by_img.setdefault(p[0], []).append((CID[g], x1, y1, x2, y2))
+    n_img = 0
+    for fn, bs in sorted(by_img.items()):
+        ipath = os.path.join(root, fn)
+        if not os.path.exists(ipath):
+            continue
+        try:
+            im = Image.open(ipath).convert("RGB")
+        except Exception as e:
+            print("    GTSDB 读图失败 %s: %s" % (fn, e)); continue
+        W, H = im.size
+        lines = []
+        for cid, x1, y1, x2, y2 in bs:
+            cx = ((x1 + x2) / 2.0) / W; cy = ((y1 + y2) / 2.0) / H
+            w = (x2 - x1) / W; h = (y2 - y1) / H
+            lines.append("%d %.6f %.6f %.6f %.6f" % (
+                cid, max(0.0, min(1.0, cx)), max(0.0, min(1.0, cy)),
+                max(0.0, min(1.0, w)), max(0.0, min(1.0, h))))
+        if not lines:
+            continue
+        buf = io.BytesIO(); im.save(buf, "JPEG", quality=92)
+        try:
+            num = int(os.path.splitext(fn)[0])
+        except ValueError:
+            num = 0
+        _emit("train" if num < 600 else "val", buf.getvalue(), fn, lines, neg)
+        n_img += 1
+    print("  GTSDB: %d 图 → %d 框" % (n_img, sum(len(v) for v in by_img.values())))
+
+
 def _emit(split, data, fn, lines, neg):
     stem = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.splitext(fn)[0])[:80]
     key = "%s_%s" % (neg["tag"], stem)
@@ -400,6 +471,9 @@ def main():
     if "tt100k" in st:
         print("TT100K（中国）…（%d 个分片）" % a.tt100k_shards)
         build_tt100k(rep, a.tt100k_shards, a.tt100k_per_img)
+    if "gtsdb" in st:
+        print("GTSDB（德国官方交通标志检测基准）…")
+        build_gtsdb(rep, {"tag": "gtsdb"})
     print("\n--- 统计 ---")
     for sp in ("train", "val"):
         ni = len(os.listdir(os.path.join(OUT, "images", sp)))

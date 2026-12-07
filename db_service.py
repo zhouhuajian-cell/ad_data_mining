@@ -15,6 +15,7 @@ from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 from sqlalchemy import func, and_, or_
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert   # create_source 的原子去重（见下）
 
 from models import (
     Base, engine, SessionLocal, get_db_session,
@@ -167,33 +168,43 @@ def create_source(
     directory_chain: List[str] = None,
     meta: Dict = None,
 ) -> Source:
-    """创建 Source 记录（去重检查）"""
-    # 检查是否已存在（同项目同相对路径）
-    existing = db.query(Source).filter(
+    """创建 Source 记录（**并发安全**）。
+
+    2026-10-15 事故：原实现是"先查再插"，并发抽帧（自适应并行 K=4）下两个线程会同时查不到、
+    同时插入 → 撞 `uq_source_project_path`（UNIQUE(project_id, relative_path)）→ IntegrityError
+    冒泡把整批任务打断（实测 DE 3 个视频目录一帧没入库）。
+
+    现在改成**数据库层原子去重**：`INSERT ... ON CONFLICT DO NOTHING`，随后回查并返回该行。
+    语义与原来一致（已存在就返回已有行）；且**不动调用方事务** —— 用 rollback 兜冲突会把调用方
+    这次已完成的写入一起丢掉，那比崩溃更难查。
+
+    ⚠️ 方言相关：这是 SQLite 写法；迁 PG/ClickHouse 时这里要一起改（见 docs/PG_CH_MIGRATION.md）。
+    """
+    db.execute(
+        sqlite_insert(Source)
+        .values(
+            source_id=str(uuid.uuid4())[:16],
+            project_id=project_id,
+            source_type=source_type,
+            source_root=source_root,
+            relative_path=relative_path,
+            directory_chain=directory_chain or [],
+            file_name=file_name,
+            extension=os.path.splitext(file_name)[1].lower(),
+            file_size=file_size,
+            file_hash=file_hash,
+            phash=phash,
+            created_time=datetime.utcnow(),
+            scan_status="completed",
+            meta=meta or {},
+        )
+        .on_conflict_do_nothing(index_elements=["project_id", "relative_path"])
+    )
+    db.flush()
+    return db.query(Source).filter(
         Source.project_id == project_id,
         Source.relative_path == relative_path,
     ).first()
-    if existing:
-        return existing
-    
-    source = Source(
-        source_id=str(uuid.uuid4())[:16],
-        project_id=project_id,
-        source_type=source_type,
-        source_root=source_root,
-        relative_path=relative_path,
-        directory_chain=directory_chain or [],
-        file_name=file_name,
-        extension=os.path.splitext(file_name)[1].lower(),
-        file_size=file_size,
-        file_hash=file_hash,
-        phash=phash,
-        meta=meta or {},
-        scan_status="completed",
-    )
-    db.add(source)
-    db.flush()
-    return source
 
 
 def get_source_by_hash(db: Session, project_id: int, file_hash: str) -> Optional[Source]:

@@ -82,6 +82,25 @@ try:
 except Exception as _patch_err:
     DB_PATCH_AVAILABLE = False
     print(f"[!] 数据库/GPU补丁加载失败，回退原有逻辑: {_patch_err}")
+# 向量化阶段的帧级去重（2026-10-14 用户："去重就做在向量化那一步"）
+# pHash 从**已解码张量**顺路算（零额外读盘/解码）；**只写 dup_of 标记，绝不删帧、不改 frame_ids**
+# （改 frame_ids 会重建 clip_id，让现有判定与人工标注全部对不上）。开关 AD_VEC_DEDUP=0 关。
+try:
+    from dedup import (phash_batch_tensor, get_project_dedup, seed_from_metadata,
+                       frame_time_from_name, record_dropped, load_dropped)
+    _VEC_DEDUP = os.environ.get("AD_VEC_DEDUP", "1").strip() != "0"
+except Exception as _vd_err:
+    phash_batch_tensor = get_project_dedup = seed_from_metadata = None
+    frame_time_from_name = record_dropped = load_dropped = None
+    _VEC_DEDUP = False
+    print(f"[!] 向量化去重不可用（不影响其它功能）: {_vd_err}")
+_VEC_DEDUP_N = [0]     # 累计"去重标记"帧数（只用于日志）
+# 新数据去重：命中"跨行程重复"就**不入库**（用户 2026-10-14："对于新数据的重复就不进库"）。
+# 同行程内的连续帧必须保留 —— 段内相邻帧本来就相似，无脑丢会让段级判定取不到帧。
+_VEC_DEDUP_DROP = _VEC_DEDUP and os.environ.get("AD_VEC_DEDUP_DROP", "1").strip() != "0"
+_VEC_DEDUP_HAMMING = int(os.environ.get("AD_VEC_DEDUP_HAMMING", "3"))
+_VEC_DEDUP_GAP = int(os.environ.get("AD_VEC_DEDUP_GAP", "1800"))   # 秒；采集时间差大于它才算"跨行程"
+_VEC_DEDUP_DROPPED = [0]  # 累计"被丢弃（未入库）"帧数
 # ===== DINO 中英词典（离线方案）：支持直接输入中文 =====
 # 服务器无法访问外网，故不使用在线翻译。
 # 优先读取外部 JSON 文件 dino_dict.json（可随时编辑增词，无需改代码），
@@ -309,6 +328,52 @@ def save_detection_record(project: str, image_id: int, result: dict):
         sub[str(image_id)] = result
         _persist_detections()
 DEVICE = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
+# ===== metadata 存储改造 P2（2026-10-09）：metadata 落 SQLite + 内存 LRU =====
+# 为什么：metadata.json（90.2 万帧 = 1.37GB 驻留内存）在 load_project_context 里一次性
+# json.load 成 list，冷启动慢、内存随帧数线性涨。开关 AD_META_STORE=sqlite 才启用；
+# 默认 json = 老行为（零风险回退）。库文件按项目放本地 NVMe：<LOCAL_INDEX_STORE>/<项目>/metadata.db。
+import meta_store as _meta_mod
+_META_STORE_MODE = os.environ.get("AD_META_STORE", "json").strip().lower()
+_META_LRU = int(os.environ.get("AD_META_LRU", "50000"))
+_meta_store = None
+_meta_store_lock = threading.Lock()
+def _get_meta_store():
+    """惰性建 MetaStore（进程级单例）。初始化失败即回退 json，绝不静默降级成"空项目"。"""
+    global _meta_store
+    if _META_STORE_MODE != "sqlite":
+        return None
+    if _meta_store is not None:
+        return _meta_store
+    with _meta_store_lock:
+        if _meta_store is None:
+            try:
+                _p = os.path.join(PROJECT_DIR, "workspace", "metadata.db")
+                os.makedirs(os.path.dirname(_p), exist_ok=True)
+                _meta_store = _meta_mod.MetaStore(_p, lru_max=_META_LRU)
+                print(f"✅ metadata 改用 SQLite（内存只留最近 {_meta_store.lru_max()} 帧）")
+            except Exception as _e:
+                print(f"[!] MetaStore 初始化失败，退回 JSON 内存模式: {_e}")
+                _meta_store = None
+    return _meta_store
+def _persist_metadata(ctx):
+    """metadata 落盘：SQLite 模式只 flush；JSON 模式原子写本地 NVMe（tmp + os.replace）。
+
+    ⚠️ 判空必须用 `is not None`，不能 `if ctx.get("meta_db")`：MetaStore 定义了 __len__
+    （返回**项目数**），库空时 bool(store) 为 False，会把已迁库的项目误判成"没落库"。
+    未迁库的项目（新项目）在 sqlite 模式下**回退写 JSON**，避免两套都不写、metadata 丢失。
+    """
+    _mdb = ctx.get("meta_db")
+    if _mdb is not None:
+        try:
+            _mdb.flush()
+        except Exception:
+            pass
+        return
+    os.makedirs(os.path.dirname(ctx["meta_path"]), exist_ok=True)
+    _tmp = ctx["meta_path"] + ".tmp"
+    with open(_tmp, "w", encoding="utf-8") as f:
+        json.dump(ctx["metadata"], f, ensure_ascii=False)
+    os.replace(_tmp, ctx["meta_path"])
 # ===== 简单登录鉴权（管理员 / 标注员）=====
 # 口令不再硬编码：只从环境变量 AD_PASSWORD / ANNOTATOR_PASSWORD 或 auth_config.json 读，
 # 未配置则为空（登录接口会直接拒绝，不会出现"空密码即可登录"）。鉴权中间件当前也是停用状态。
@@ -1027,8 +1092,11 @@ class _FakeIndex:
 def _project_cache_evict_oldest(keep: str = ""):
     """project_cache 上限（AD_PROJECT_CACHE_MAX，默认 8）：超了淘汰最久未用的项目。
 
-    为什么要淘汰：每个访问过的项目都会把 metadata(list[dict]) + FAISS 索引常驻，
-    185k 帧约 0.9GB（索引每帧 4608B）+ 字典几百 MB，多项目切换后全留在内存里。
+    为什么要淘汰：每个访问过的项目都会把 FAISS 索引常驻（90 万帧 ≈ 3.9GB，**索引仍全量常驻**）。
+    ⚠️ **默认必须是 8，不能调小**（2026-10-09 踩过）：曾把它降到 2 想省内存，结果大项目频繁被
+    淘汰 → 每次检索/访问都重读 4GB 索引，实测 ctx 冷加载 **14~70 秒**（叠加外部高 CPU 进程更慢），
+    用户直接报"搜索变慢了"。省内存要靠 metadata 惰性化（P2，已做）+ 索引分片（P1，待做），
+    **不能靠频繁淘汰上下文**——索引重载的代价远大于省下的内存。
     ⚠️ **跳过"正在跑抽帧任务"的项目**——否则会把它正在写的 metadata/索引释放掉。
     淘汰只是从缓存移除（释放内存），下次使用时从盘上重载，语义不变。"""
     try:
@@ -1070,6 +1138,58 @@ def _project_load_lock(name):
         if name not in _project_load_locks:
             _project_load_locks[name] = threading.Lock()
         return _project_load_locks[name]
+def _replace_metadata(ctx, recs):
+    """整表替换 metadata（重建/删除后）。SQLite 模式下**必须**走存储层：
+    `ctx["metadata"] = [...]` 只是换掉内存对象，库里旧行还在 → 重建后 id 错位
+    （2026-10-09 发现：4369/12648/12654 三处就是这么写的）。JSON 模式语义不变。"""
+    _mdb = ctx.get("meta_db")
+    if _mdb is not None:
+        _mdb[ctx["name"]].replace_all(list(recs))
+    else:
+        ctx["metadata"] = list(recs)
+    _refresh_meta_index(ctx)
+
+def _refresh_meta_index(ctx):
+    """重建轻量索引（vids/filenames/n_meta），在 metadata 被增删改后调用。"""
+    _mdb = ctx.get("meta_db")
+    try:
+        if _mdb is not None:
+            ctx["vids"] = _mdb.vids(ctx["name"])
+            ctx["filenames"] = _mdb.filenames(ctx["name"])
+        else:
+            ctx["vids"] = [m.get("id", i) for i, m in enumerate(ctx["metadata"])]
+            ctx["filenames"] = set(
+                os.path.basename(m.get("path") or "") for m in ctx["metadata"] if m.get("path"))
+    except Exception:
+        pass
+    try:
+        ctx["n_meta"] = len(ctx["metadata"])
+    except Exception:
+        ctx["n_meta"] = 0
+
+def _resolve_export_paths(ctx, want_basenames):
+    """给出 basename 集合 → {basename: path}，供导出/交付定位原图。
+
+    ⚠️ 别用 `for m in ctx["metadata"]` 全量遍历（2026-10-09 踩过）：SQLite 模式下那等于
+    **逐帧查库 + 反序列化全项目**（90 万帧），导出会又慢又吃内存。这里只取要用的那些。
+    """
+    want = set(b for b in want_basenames if b)
+    out = {}
+    if not want:
+        return out
+    _mdb = ctx.get("meta_db")
+    if _mdb is not None:
+        try:
+            out = _mdb.path_by_filename(ctx["name"], want)
+        except Exception:
+            out = {}
+        return out
+    for m in ctx["metadata"]:
+        _fn = os.path.basename(m.get("path") or "")
+        if _fn in want and _fn not in out:
+            out[_fn] = m.get("path")
+    return out
+
 def load_project_context(project_name: str):
     p_name, p_dir, img_dir, idx_path, meta_path = get_project_paths(project_name)
     if p_name in project_cache:
@@ -1101,7 +1221,26 @@ def _load_project_context_cold(p_name, p_dir, img_dir, idx_path, meta_path):
             except Exception as _e:
                 _log(f"[项目] {p_name} 从 NAS 回迁失败({_e})，按空项目继续")
     metadata = []
-    if os.path.exists(meta_path):
+    meta_db = None
+    if _META_STORE_MODE == "sqlite":
+        # 库是**共享的** workspace/metadata.db（与迁移工具 _migrate_meta_to_sqlite.py 一致），
+        # 不是 per-project 文件。项目名是表内主键的一部分，不是文件名（2026-10-09 踩过：
+        # 第一版按 <项目目录>/metadata.db 找，和迁移工具写的位置对不上，永远回退 JSON）。
+        _st = _get_meta_store()
+        if _st is not None:
+            metadata = _st[p_name]
+            try:
+                _n = len(metadata)
+            except Exception:
+                _n = 0
+            if _n > 0:
+                meta_db = _st
+            else:
+                metadata = []   # 库空 → 回退（不静默当空项目：下面还会试 JSON）
+    if meta_db is None and not isinstance(metadata, list):
+        metadata = []
+    if not metadata and meta_db is None and os.path.exists(meta_path):
+        # 未迁库（或库空）→ 老行为读 JSON
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
                 metadata = json.load(f)
@@ -1138,7 +1277,9 @@ def _load_project_context_cold(p_name, p_dir, img_dir, idx_path, meta_path):
         "meta_path": meta_path,
         "index": index,
         "metadata": metadata,
+        "meta_db": meta_db,     # 非 None = metadata 走 MetaStore（落库）；None = JSON list
     }
+    _refresh_meta_index(ctx)    # 轻量索引：避免调用方写 len()+全量遍历（SQLite 下会灌内存）
     if broken:
         ctx["index_broken"] = broken
     project_cache[p_name] = ctx
@@ -1199,10 +1340,7 @@ def save_project_context(ctx):
                 except Exception:
                     _t_idx = 0.0
             _t1 = time.time()
-            _tmp = ctx["meta_path"] + ".tmp"
-            with open(_tmp, "w", encoding="utf-8") as f:
-                json.dump(ctx["metadata"], f, ensure_ascii=False)
-            os.replace(_tmp, ctx["meta_path"])
+            _persist_metadata(ctx)
             _t_meta = time.time() - _t1
             # 分环节计时：写盘是"每批都要重写整个索引"的 O(索引) 操作，
             # 任务跑得慢到底是卡在读帧还是卡在落盘，看这一行就知道（超过 1s 才记，免刷屏）。
@@ -1797,21 +1935,21 @@ def _extract_and_index_unlocked(ctx, image_paths: List[str], frame_meta: dict = 
             except Exception:
                 _mw = _mh = _ms = None
             valid_tensors = tensors[mask].to(DEVICE, non_blocking=True)
-            with _gpu_slot("SigLIP 特征提取"):
-                if siglip_model is None:
-                    # 锁在批与批之间是放开的：别的 AI 任务（如检测加载 YOLO 时）会趁隙把
-                    # SigLIP 卸掉腾显存。这里拿到 None 再硬跑就是 500，所以本轮提前收尾；
-                    # 已完成的批次在函数末尾照常入库，重跑即可续做。
-                    _vectorize_state["status"] = "evicted"
-                    _log("[向量化] SigLIP 中途被其它 AI 任务卸载，本轮提前结束（已完成批次已入库，可重跑续做）")
-                    break
-                if DEVICE == "cuda":
-                    with torch.cuda.amp.autocast():
-                        feats = siglip_model.get_image_features(pixel_values=valid_tensors)
-                else:
-                    feats = siglip_model.get_image_features(pixel_values=valid_tensors)
-            feats = feats / feats.norm(dim=-1, keepdim=True)
-            extracted_feats.append(feats.cpu().numpy().astype(np.float32))
+            _t_rec0 = len(extracted_records)   # 本批起点：中途 SigLIP 被卸载时要回滚本批记录，否则记录/特征错位
+            # —— 判重与编码的**先后次序**（2026-10-15 调整）：pHash 只依赖**已解码张量**，
+            #    所以先判重、再只对"会入库"的帧做 SigLIP 编码 → 被判重丢弃的帧一帧 GPU 都不烧。
+            #    判定口径与结果不变（SigLIP 用逐样本 LayerNorm，少编码几帧不影响保留帧特征）。
+            _dd = None
+            _ph = None
+            _drop_idx = set()      # 本批"因跨行程重复而丢弃"的行号（不入库）
+            _added_ids, _added_hs = [], []   # 本批已登记进判重索引的帧（未编码就中断时要撤销）
+            if _VEC_DEDUP:
+                try:
+                    _dd = get_project_dedup(ctx["name"])
+                    seed_from_metadata(ctx["name"], ctx.get("metadata"), _dd)
+                    _ph = phash_batch_tensor(valid_tensors)
+                except Exception as _e_ph:
+                    _dd, _ph = None, None
             valid_paths = [paths[i] for i in range(len(paths)) if valids[i] == 1]
             valid_idx = [i for i in range(len(paths)) if valids[i] == 1]
             for _k, p in enumerate(valid_paths):
@@ -1840,12 +1978,67 @@ def _extract_and_index_unlocked(ctx, image_paths: List[str], frame_meta: dict = 
                             _rec["file_size"] = int(_ms[_i])
                     except Exception:
                         pass
+                # 帧级去重（判定放在入库**之前**）：
+                #   命中 pHash 汉明 ≤ 阈值 **且跨行程**（采集时间差 > GAP）→ **新数据不入库**；
+                #   同行程内的连续帧 → 只写 dup_of 标记、照常入库。
+                if _dd is not None and _ph is not None:
+                    try:
+                        _h = int(_ph[_k])
+                        _ft = frame_time_from_name(p)
+                        _dup, _cross = _dd.find(_h, _ft, hamming=_VEC_DEDUP_HAMMING, gap=_VEC_DEDUP_GAP)
+                        if _dup is not None and _cross and _VEC_DEDUP_DROP:
+                            record_dropped(ctx["name"], p, _dup, _h, _ft)
+                            _VEC_DEDUP_DROPPED[0] += 1
+                            _drop_idx.add(_k)
+                            continue                      # ← 本帧不入库（也不进索引）
+                        _rec["phash"] = _h
+                        if _dup is not None:
+                            _rec["dup_of"] = _dup         # 同行程内近似：只标不丢
+                            _VEC_DEDUP_N[0] += 1
+                        _dd.add_many([current_id], [_h], [_ft])
+                        _added_ids.append(current_id); _added_hs.append(_h)   # 供"未编码就中断"时撤销
+                    except Exception:
+                        pass
                 extracted_records.append(_rec)
                 # 面板实时进度：原来 processed_count 只在整段跑完后赋值一次（见直导 worker 尾部），
                 # 前端全程显示 0，用户据此报「向量化没跑」——实测 124 张/秒在跑却看不出来。
                 # 这里逐图回写；只在当前是直导任务时才写，抽帧/搜索路径的语义不受影响。
                 if task_status.get("is_running") and task_status.get("task_type") == "import":
                     task_status["processed_count"] = len(extracted_records)
+            # 只对"会入库"的帧做 SigLIP 编码（被判重丢弃的帧不烧 GPU）
+            if _drop_idx:
+                if len(_drop_idx) >= len(valid_paths):
+                    _log("[向量化] %s 本批 %d 帧全部判为跨行程重复，跳过 SigLIP 编码（未入库）"
+                         % (ctx["name"], len(valid_paths)))
+                    continue
+                _enc_tensors = valid_tensors[
+                    torch.tensor([i not in _drop_idx for i in range(len(valid_paths))],
+                                 dtype=torch.bool, device=DEVICE)]
+            else:
+                _enc_tensors = valid_tensors
+            with _gpu_slot("SigLIP 特征提取"):
+                if siglip_model is None:
+                    # 锁在批与批之间是放开的：别的 AI 任务（如检测加载 YOLO 时）会趁隙把
+                    # SigLIP 卸掉腾显存。这里拿到 None 再硬跑就是 500，所以本轮提前收尾。
+                    # ⚠️ 本批**尚未编码** → 必须回滚本批已追加的记录与判重登记，否则：
+                    #    ① 记录没有对应特征 → 元数据与索引错位；
+                    #    ② 判重索引留下"根本没入库"的哈希 → 以后同哈希的帧被判重复而**误丢**。
+                    _vectorize_state["status"] = "evicted"
+                    _log("[向量化] SigLIP 中途被其它 AI 任务卸载，本轮提前结束（已完成批次已入库，可重跑续做）")
+                    del extracted_records[_t_rec0:]
+                    if _dd is not None and _added_ids:
+                        try:
+                            _dd.remove_many(_added_ids, _added_hs)
+                        except Exception:
+                            pass
+                    break
+                if DEVICE == "cuda":
+                    with torch.cuda.amp.autocast():
+                        feats = siglip_model.get_image_features(pixel_values=_enc_tensors)
+                else:
+                    feats = siglip_model.get_image_features(pixel_values=_enc_tensors)
+            feats = feats / feats.norm(dim=-1, keepdim=True)
+            extracted_feats.append(feats.cpu().numpy().astype(np.float32))
     if extracted_feats:
         _n_in = len(extracted_records)
         _t_enc = time.time() - _t_enc0
@@ -1858,9 +2051,10 @@ def _extract_and_index_unlocked(ctx, image_paths: List[str], frame_meta: dict = 
         _t_before_save = time.time()
         save_project_context(ctx)
         # 分环节计时：这一批到底卡在"读帧+解码+编码"还是"落盘"，看这一行就分得清
+        _dedup_note = ("，去重标记 %d / 丢弃 %d（累计）" % (_VEC_DEDUP_N[0], _VEC_DEDUP_DROPPED[0])) if _VEC_DEDUP else ""
         _log(f"[向量化] {ctx['name']} 本批 {_n_in} 帧：读+解码+编码 {_t_enc:.1f}s"
              f"（{_n_in / max(_t_enc, 1e-6):.1f} 帧/秒）"
-             f" → 落盘 {time.time() - _t_before_save:.1f}s")
+             f" → 落盘 {time.time() - _t_before_save:.1f}s{_dedup_note}")
     return len(extracted_records)
 # ----------------- 数据导入与上传路由 -----------------
 # 🌟 直导(import) 后台任务状态（单槽，独立于打包/抽帧，可与其它任务并行）
@@ -1885,6 +2079,28 @@ delivery_status = {
     "project": "",
     "msg": "闲置中",
 }
+# 🌟 导出(export_selected) 后台任务状态（独立单槽）：用户 2026-10-09 要求"导出也进任务总览看进度"。
+# 用状态槽而不是 DB Job：导出是同步分块写文件，单槽够用，且能和 import/delivery 同一套大盘字段。
+export_status = {
+    "is_running": False,
+    "is_cancelled": False,
+    "current_path": "",
+    "processed_count": 0,
+    "total_count": 0,
+    "task_type": "",
+    "project": "",
+    "msg": "闲置中",
+}
+def _export_status_set(project, running, msg, done=0, total=0):
+    """更新导出状态槽（导出任务进大盘用）。"""
+    global export_status
+    export_status.update({
+        "is_running": bool(running), "task_type": "export", "project": project or "",
+        "msg": msg, "processed_count": int(done), "total_count": int(total),
+        # current_path 只放项目名——大盘按 f"{task_type}:{current_path}" 拼 key，
+        # 这里再带前缀会拼成 "export:export:项目"（2026-10-09 踩到）。
+        "current_path": project or "",
+    })
 def background_full_pipeline_worker(project: str, source_path: str):
     """后台线程：递归扫描目录（支持多路径逗号分隔）+ PIL 校验 + 登记入库 + 自动提取特征"""
     global task_status
@@ -1899,13 +2115,7 @@ def background_full_pipeline_worker(project: str, source_path: str):
     _log("▶ 直导任务开始: " + source_path)
     try:
         ctx = load_project_context(project)
-        existing_filenames = set(
-            [
-                os.path.basename(m.get("path", ""))
-                for m in ctx["metadata"]
-                if "path" in m
-            ]
-        )
+        existing_filenames = set(ctx.get("filenames") or set())   # 预建集合，避免全量遍历 metadata
         new_saved_paths = []
         # 兼容处理单路径或多个逗号分隔的路径
         paths = [p.strip() for p in source_path.split(",") if p.strip()]
@@ -2038,8 +2248,12 @@ def background_full_pipeline_worker(project: str, source_path: str):
             with _project_lock(ctx["name"]):
                 processed_count = extract_and_index_project(ctx, new_saved_paths)
                 # 给这批新图记录 src_dir（锁内完成，切片准确，供交付打包定位伴生文件）
+                # ⚠️ 读-改-写回：SQLite 模式下切片返回的是**副本**，就地改 rec 不回库（2026-10-09）
                 if processed_count:
-                    for rec in ctx["metadata"][-processed_count:]:
+                    _md = ctx["metadata"]
+                    _n = len(_md)
+                    for _i in range(_n - processed_count, _n):
+                        rec = dict(_md[_i])
                         fn = rec.get("filename")
                         if fn and fn in src_map:
                             sd, rel = src_map[fn]
@@ -2048,6 +2262,7 @@ def background_full_pipeline_worker(project: str, source_path: str):
                                 rec["directory_chain"] = [
                                     c for c in rel.split(os.sep) if c
                                 ]
+                            _md[_i] = rec
                     save_project_context(ctx)
         task_status["processed_count"] = processed_count
         if processed_count and DB_PATCH_AVAILABLE:
@@ -2217,7 +2432,7 @@ async def get_all_tasks_status(project: str = Query(None)):
     except Exception:
         pass
     # 2) 直导(import) 与 打包(delivery) 各自独立的单槽状态，并入大盘；同样按项目过滤
-    for _st in (task_status, delivery_status):
+    for _st in (task_status, delivery_status, export_status):
         if _st.get("is_running") or _st.get("msg"):
             if (not project) or _st.get("project") == project:
                 key = f"{_st.get('task_type', 'task')}:{_st.get('current_path') or _st.get('project') or '当前任务'}"
@@ -2242,7 +2457,7 @@ async def clear_finished_tasks():
         for k in finished:
             extract_task_pool.pop(k, None)
     # 直导/打包单槽若未在运行，也清掉残留的完成提示，避免大盘常驻"已完成"
-    for _st in (task_status, delivery_status):
+    for _st in (task_status, delivery_status, export_status):
         if not _st.get("is_running"):
             _st["msg"] = ""
             _st["project"] = ""
@@ -2472,13 +2687,7 @@ def _run_extract_one(
                 entry["msg"] = "⚠️ 任务已手动中止！已入底库的图片保留。"
                 return "⚠️ 任务已手动中止！已入底库的图片保留。"
             ctx = load_project_context(project)
-            existing_filenames = set(
-                [
-                    os.path.basename(m.get("path", ""))
-                    for m in ctx["metadata"]
-                    if "path" in m
-                ]
-            )
+            existing_filenames = set(ctx.get("filenames") or set())   # 预建集合
             jobs = []
             src_map = {}
             for p in selected:
@@ -2500,11 +2709,16 @@ def _run_extract_one(
                 with _project_lock(ctx["name"]):
                     vec = extract_and_index_project(ctx, new_saved_paths)
                     # 给这批新图记录 src_dir（锁内完成，切片准确，供交付打包定位伴生文件）
+                    # ⚠️ 读-改-写回：SQLite 模式下切片是副本，就地改不回库（2026-10-09）
                     if vec:
-                        for rec in ctx["metadata"][-vec:]:
+                        _md = ctx["metadata"]
+                        _n = len(_md)
+                        for _i in range(_n - vec, _n):
+                            rec = dict(_md[_i])
                             fn = rec.get("filename")
                             if fn and fn in src_map:
                                 rec["src_dir"] = src_map[fn]
+                                _md[_i] = rec
                         save_project_context(ctx)
                         if DB_PATCH_AVAILABLE:
                             from db_service import ensure_sync_hook, sync_metadata_paths
@@ -2923,6 +3137,7 @@ def _extract_video_frames(
         os.makedirs(_out_dir, exist_ok=True)
     except Exception as e:
         raise Exception(f"无法创建帧输出子目录 {_out_dir}: {e}")
+    _on_disk = None   # 该桶【盘上已有】的文件名集合（懒加载一次，见下方 interval 分支）
     video_fps = cap.get(cv2.CAP_PROP_FPS)
     if not video_fps or video_fps <= 0:
         video_fps = 30.0
@@ -2961,6 +3176,41 @@ def _extract_video_frames(
             frame_interval = max(1, int(round(step * video_fps)))
         else:
             frame_interval = max(1, step)
+    # 整条视频已抽完 → 直接跳过、完全不解码（2026-10-16）。续跑/重跑时绝大多数视频其实早就抽完，
+    # 原实现仍会从头把每一帧解码一遍、只为最后什么都不写 —— 13 条路径并行时就是这样把 CIFS 打死、
+    # 线程卡在 os.path.exists 上（连急停信号都进不去）。判据：frame_interval 固定、帧号确定，
+    # "预期帧号集合"可静态推出，直接比集合就行：
+    #   (a) 全部【已登记】 → 这条完全不用管，零代价跳过；
+    #   (b) 盘上有、但【没登记】 → **也不解码、不重写**，直接把盘上文件登记进 new_saved_paths。
+    #       为什么强调不重写：帧名按源帧号确定性生成，同名即同内容；上次跑到一半被打断时帧已经
+    #       写进网盘、只是没进索引 —— 把这几万~几十万帧重新编码+覆盖一遍纯属白压一次 CIFS。
+    # 只在 interval + count（帧号可静态推出）时启用；time 模式与 fixed_count/ratio/adaptive 不启用。
+    if mode == "interval" and unit != "time":
+        _ftot = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if _ftot > 0:
+            _need_idx = list(range(0, _ftot, frame_interval))
+            _need = ["%s_%06d.jpg" % (_bucket_name, _i) for _i in _need_idx]
+            if all(_f in existing_filenames for _f in _need):
+                cap.release()
+                return 0
+            try:
+                _on_disk = set(os.listdir(_out_dir))
+            except Exception:
+                _on_disk = None
+            if _on_disk and all(_f in _on_disk for _f in _need):
+                for _f, _i in zip(_need, _need_idx):
+                    _d = os.path.join(_out_dir, _f)
+                    new_saved_paths.append(_d)
+                    existing_filenames.add(_f)
+                    if frame_meta is not None:
+                        frame_meta[_d] = {
+                            "frame_index": _i,
+                            "timestamp": round(_i / video_fps, 3),
+                            "video_filename": os.path.basename(video_path),
+                            "video_path": video_path,
+                        }
+                cap.release()
+                return len(_need)
     # 自适应模式：HSV 64-bin 直方图（比 YUV 更能区分场景/光照变化）
     def _hist_hsv(frame):
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -2980,17 +3230,22 @@ def _extract_video_frames(
         if fn in existing_filenames:
             return False
         dst = os.path.join(_out_dir, fn)
-        ok = False
-        try:
-            ok = bool(cv2.imwrite(dst, frame, [cv2.IMWRITE_JPEG_QUALITY, 95]))
-        except Exception as e:
-            raise Exception(f"帧写入异常 {dst}: {e}")
-        if not ok:
-            # 目录不可写/磁盘满/网盘掉线：必须报错，否则统计为0帧却提示成功(静默丢数据)
-            raise Exception(
-                f"帧写入失败（目录不可写或网盘未挂载）: {_out_dir}"
-            )
-        if os.path.exists(dst):
+        # 盘上已有、只是【没登记】的帧 → 只登记、绝不重写（2026-10-16）：帧名按源帧号确定性生成，
+        # 同名即同内容；上次跑到一半被打断时文件已落盘、只是没进索引 —— 重新编码+覆盖一遍纯属白压 CIFS。
+        # _on_disk 是抽帧开始时对该桶的一次 listdir（最坏情况为空 → 退回原来的"写后 stat"路径）。
+        _reuse = bool(_on_disk and fn in _on_disk)
+        ok = _reuse
+        if not _reuse:
+            try:
+                ok = bool(cv2.imwrite(dst, frame, [cv2.IMWRITE_JPEG_QUALITY, 95]))
+            except Exception as e:
+                raise Exception(f"帧写入异常 {dst}: {e}")
+            if not ok:
+                # 目录不可写/磁盘满/网盘掉线：必须报错，否则统计为0帧却提示成功(静默丢数据)
+                raise Exception(
+                    f"帧写入失败（目录不可写或网盘未挂载）: {_out_dir}"
+                )
+        if _reuse or os.path.exists(dst):
             new_saved_paths.append(dst)
             existing_filenames.add(fn)
             saved += 1
@@ -3078,9 +3333,7 @@ def _run_video_list(
         entry["msg"] = "未找到任何视频文件"
         return
     ctx = load_project_context(project)
-    existing_filenames = set(
-        os.path.basename(m.get("path", "")) for m in ctx["metadata"] if m.get("path")
-    )
+    existing_filenames = set(ctx.get("filenames") or set())   # 预建集合，避免全量遍历 metadata
     new_saved_paths = []
     frame_meta = {}
     _vec_inline_total = 0   # 抽帧中"流水线向量化"的累计数（原来只统计尾批，报告里看着像没向量化）
@@ -3253,10 +3506,120 @@ def _maybe_auto_detect(project: str):
         _log(f"[自动检测] {project} → " + json.dumps(r, ensure_ascii=False)[:140])
     except Exception as _e:
         _log(f"[自动检测] 提交失败(不影响抽帧): {_e}")
+def _write_clip_judge_status(project, running, done, total, msg=""):
+    """把段级判定进度写进 workspace/clip_judge_status.json —— 任务总览靠它显示（ts 在 5 分钟内才算"在跑"）。
+
+    ⚠️ 2026-10-21 补：这个文件原来**只有 auto_ingest 守护会写**，而欧洲那条配置是 enabled=false →
+    判定明明在跑（py-spy 能看到 predict_clip 线程），任务栏却一片空白（用户："任务栏没显示？"）。
+    判定工人自己写进度，就不依赖外部守护了。"""
+    try:
+        _p = os.path.join(PROJECT_DIR, "workspace", "clip_judge_status.json")
+        os.makedirs(os.path.dirname(_p), exist_ok=True)
+        _tmp = _p + ".tmp"
+        with open(_tmp, "w", encoding="utf-8") as _f:
+            json.dump({"project": project, "running": bool(running), "done": int(done),
+                       "total": int(total), "ts": time.time(), "msg": msg},
+                      _f, ensure_ascii=False)
+        os.replace(_tmp, _p)
+    except Exception:
+        pass
+def _free_project_indexes_for_judge(keep: str) -> int:
+    """段级判定开始前，释放**不参与判定**的其它项目索引，把内存让给 VLM。
+
+    为什么：判定是**纯 VLM 推理 + 读 clips.json**，一次都不碰 FAISS 索引；
+    但 project_cache 会把访问过的项目索引全量常驻（实测南美 8.3G + 东南亚 4.0G = **12.26GB**）。
+    2026-10-27 实测死结：`待判 60073 段，但可用只有 7276MB < 8192MB` —— 索引白占 12G，
+    判定门槛永远差一口气，看护于是每 10 分钟重启一次服务，判定永远起不来。
+
+    为什么安全：淘汰只是从缓存移除（语义不变），下次搜索/访问时 load_project_context 从盘重载。
+    代价是**判定期间第一次搜别的项目会慢一次**（冷加载 14~70 秒，见 _project_cache_evict_oldest）。
+    用户 2026-10-27 明确："跑 clip 期间一般没人使用" → 这个代价可接受。
+
+    ⚠️ 必须跳过 keep 本身（判定要读它的 metadata），也必须跳过正在跑抽帧的项目
+    （否则会释放它正在写的 metadata/索引）。
+    ⚠️ 显存那一路是 make_room_for 管的，这里只管**内存**（索引在 RAM 不在 VRAM），别混。
+    ⚠️ **开关语义是"默认开"**：这里不能直接用 _adaptive_flag（它默认 False，会把功能关掉）。
+      写 AD_CLIP_JUDGE_FREE_INDEX=0 才关闭，回到"索引全常驻"（即 10-27 之前的行为）。
+    """
+    if str(os.environ.get("AD_CLIP_JUDGE_FREE_INDEX", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return 0
+    freed = 0
+    try:
+        busy = set()
+        got = False
+        try:
+            # 同 _project_cache_evict_oldest：绝不自锁（_extract_lock 非重入）
+            got = _extract_lock.acquire(timeout=0.5)
+            if got:
+                for _e in extract_task_pool.values():
+                    if _e.get("is_running") and _e.get("project"):
+                        busy.add(_e["project"])
+        except Exception:
+            pass
+        finally:
+            if got:
+                try:
+                    _extract_lock.release()
+                except Exception:
+                    pass
+        for _k in list(project_cache.keys()):
+            if _k == keep or _k in busy:
+                continue
+            _mb = 0
+            try:
+                _idx = (project_cache.get(_k) or {}).get("index")
+                _nt = int(getattr(_idx, "ntotal", 0) or 0)
+                _mb = _nt * FEAT_DIM * 4 // 1048576 if _nt else 0
+            except Exception:
+                pass
+            project_cache.pop(_k, None)
+            freed += _mb
+            _log(f"[判定] 释放项目上下文 {_k}（约 {_mb} MB，本次判定用不到索引，留内存给 VLM）")
+        if freed:
+            # 释放 Python 对象后要把碎片还给系统，否则 RSS 仍显示占用（实测 idx_bytes 才是真账）
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return freed
 def _auto_clip_judge_worker(project: str):
     """段级接地判定循环（45 分钟预算/轮；单飞锁防重叠；闸门同上）。"""
     t0 = time.time()
+    judged, _pend = 0, 0          # 提到 try 外：finally 里要写状态文件
     try:
+        # ⚠️ 先扫 clips、再看有没有待判段，**最后才加载 VLM**（2026-10-09 事故教训）：
+        # 原来一进来就 init_vlm_local()，于是"没有待判段"的空闲轮也会把 7B(10.5GB) 装上，
+        # 与 YOLO/SigLIP 抢显存和内存 → 反复 OOM 杀服务（用户看到 502）。
+        # 空轮就该在扫段那一步直接退出，绝不该碰模型。
+        try:
+            ctx = load_project_context(project)
+            _clips = build_clips_from_metadata(ctx, 30)
+            save_clips(ctx, _clips)
+        except Exception as _e:
+            _log(f"[自动判定] clips/scan 失败 {project}: {_e}")
+            return
+        try:
+            _d0 = clips_list(project=project, page=1, size=1, light=1, has_vlm=2)
+            _pend = int((_d0 or {}).get("total") or 0)
+        except Exception:
+            _pend = -1     # 查不到就保守继续（走下面的正常流程）
+        if _pend == 0:
+            _log(f"[自动判定] {project} 无待判段，跳过（不加载 VLM）")
+            _write_clip_judge_status(project, False, 0, 0, "无待判段")
+            return
+        _write_clip_judge_status(project, True, 0, max(_pend, 0), "本轮开始")
+        # 2026-10-27：**加载 VLM 之前**先把不参与判定的其它项目索引释放掉。
+        # 顺序很重要：这一步必须在 init_vlm_local() 之前，否则 VLM 装上来时索引已吃掉 12G，
+        # 可用内存贴着 4G 地板 → 判定循环一起步就被内存闸门/看护按死（实测每 10 分钟重启一次）。
+        try:
+            _freed = _free_project_indexes_for_judge(project)
+            if _freed:
+                _log(f"[判定] {project} 让路完成，共释放约 {_freed} MB（判定期间索引不参与，可安全重载）")
+        except Exception as _e:
+            _log(f"[判定] 索引让路失败（不影响判定继续）: {_e}")
         try:
             if vlm_model is None and LOAD_MODELS:
                 init_vlm_local()   # 含非 7B 自动卸载保护
@@ -3265,15 +3628,23 @@ def _auto_clip_judge_worker(project: str):
         if VLM_REQUIRE_7B and not vlm_model_info()["is_7b"]:
             _log(f"[自动判定] {project} 跳过：VLM 非 7B")
             return
-        try:
-            ctx = load_project_context(project)
-            _clips = build_clips_from_metadata(ctx, 30)
-            save_clips(ctx, _clips)
-        except Exception as _e:
-            _log(f"[自动判定] clips/scan 失败 {project}: {_e}")
-            return
+        # 🛑 中止标志：任务栏「中止」写的就是这个文件（内容=项目名，空=全部）。
+        # ⚠️ 2026-10-21 补：原来这个工人只查"管道忙不忙"、**根本不看 CLIP_JUDGE_STOP** →
+        # 用户点中止没反应（"咋停不掉"）。现在每段前后都查一次，一段之内就能停。
+        _stop_f = os.path.join(PROJECT_DIR, "workspace", "CLIP_JUDGE_STOP")
+        def _stop_requested():
+            try:
+                if not os.path.exists(_stop_f):
+                    return False
+                _c = (open(_stop_f, encoding="utf-8").read() or "").strip()
+                return (not _c) or (_c == project)
+            except Exception:
+                return False
         judged, page = 0, 1
         while time.time() - t0 < 45 * 60:
+            if _stop_requested():
+                _log(f"[自动判定] {project} 收到中止标志（CLIP_JUDGE_STOP），本轮停止")
+                break
             if _running_tag_jobs_any() or _pipeline_busy():
                 _log(f"[自动判定] {project} 管道忙，本轮让路（下轮继续）")
                 break
@@ -3281,20 +3652,32 @@ def _auto_clip_judge_worker(project: str):
             items = (d or {}).get("items") or []
             if not items:
                 break
+            _stopped = False
             for c in items:
+                if _stop_requested():
+                    _log(f"[自动判定] {project} 收到中止标志，停止")
+                    _stopped = True
+                    break
                 if not c.get("decision"):
                     if time.time() - t0 > 45 * 60:
                         break
                     try:
                         clips_analyze_single(project=project, clip_id=c["clip_id"])
                         judged += 1
+                        _write_clip_judge_status(project, True, judged, max(_pend, 0))
                     except Exception as _e:
                         _log(f"[自动判定] 段判定失败 {c['clip_id'][:40]}: {_e}")
+            if _stopped:
+                break
             if len(items) < 100:
                 break
             page += 1
         _log("[自动判定] %s 本轮完成 %d 段（用时 %.0f 分）" % (project, judged, (time.time() - t0) / 60))
     finally:
+        try:
+            _write_clip_judge_status(project, False, judged, max(_pend, 0), "本轮结束")
+        except Exception:
+            pass
         _AUTO_CLIP_LOCK.release()
 def _maybe_auto_clip_judge(project: str):
     if not _adaptive_flag("AD_AUTO_CLIP"):
@@ -3788,29 +4171,44 @@ async def export_delivery(
 # 为什么单独做：原来前端是 `a.download=...; a.click()` **纯浏览器下载** —— 文件只落到用户
 # Downloads 文件夹，网盘的 test/json 与 test/jiaofu 里什么都没有（用户报"这里没有导出的"）。
 # 现在改成：前端把条目 POST 上来，服务端写 json + 硬链接原图，落到交付目录并自动合并。
+def _export_sub(tag):
+    """导出/检索产物进哪个子目录（大小写与用户已建目录一致）。**只在这一处判定**。
+
+    2026-10-15 的 bug 是"各处各判一遍 + 前端按导出名前缀猜" → 「导出已勾选 (DINO-JSON)」
+    的产物也进了 siglip（实测 json/Dino 自 10-08 起为空）。改 tag 口径只改这里。
+    """
+    return "Dino" if str(tag or "").lower().startswith("dino") else "siglip"
+
 @app.post("/api/export_selected")
-async def export_selected(
-    project: str = Form("default"),
-    tag: str = Form("siglip"),
-    items: str = Form("[]"),          # JSON 字符串：前端选中的条目数组
-):
+async def export_selected(request: Request):
+    # ⚠️ 必须手动 `request.form(max_part_size=...)` 读表单：Starlette 对 multipart **单个 part 默认限
+    #    1MB**，选中条目多时 `items` 字段 >1MB 会被直接拒绝、返回 400
+    #    `{"detail":"Part exceeded maximum size of 1024KB."}`，**请求根本进不到这里**
+    #    （2026-10-09 用户导出"点了导出、网盘里没文件、日志也没记录"的根因；选得少时不触发，
+    #    所以一直潜伏）。放宽到 64MB（前端最多选搜索 top_k≈5000 条 ≈ 2.5MB，留足余量）。
+    try:
+        _form = await request.form(max_part_size=64 * 1024 * 1024)
+    except Exception as _e:
+        return {"code": 400, "msg": "表单解析失败: %s" % str(_e)[:120]}
+    project = str(_form.get("project") or "default")
+    tag = str(_form.get("tag") or "siglip")
+    items_raw = str(_form.get("items") or "[]")   # JSON 字符串：前端选中的条目数组
     proj = project or "default"
     try:
-        items = json.loads(items or "[]")
+        items = json.loads(items_raw or "[]")
     except Exception:
         items = []
     if not items:
         return {"code": 400, "msg": "没有可导出的条目"}
 
     def _work():
+        _n_total = len(items)
+        _export_status_set(proj, True, "导出中… 0/%d" % _n_total, 0, _n_total)
         try:
             ctx = load_project_context(proj)
-            _by_fn = {}
-            for m in (ctx.get("metadata") or []):
-                _fn = os.path.basename(m.get("path") or "")
-                if _fn:
-                    _by_fn.setdefault(_fn, m.get("path"))
-            sub = "Dino" if str(tag).lower().startswith("dino") else "siglip"
+            _want = [it.get("filename") or "" for it in items]
+            _by_fn = _resolve_export_paths(ctx, _want)
+            sub = _export_sub(tag)
             jdir = os.path.join(EXPORT_JSON_DIR, sub)
             ddir = os.path.join(EXPORT_DELIVERY_DIR, sub)
             _ts = time.strftime("%Y%m%d_%H%M%S")
@@ -3820,44 +4218,72 @@ async def export_selected(
             img_dir = _bundle
             for d in (jdir, _bundle):
                 os.makedirs(d, exist_ok=True)
+            # 导出 json 带上「源数据路径」（用户 2026-10-15）：
+            # ⚠️ 前端原先把 /api/source_info 的整条 `{"source": {...}}` 塞进了 source 字段 →
+            #    导出里变成 source.source.source_root（多套一层），按 source.source_root 读永远是空。
+            #    这里脱一层 + 再给一个单值 source_path，交付方不必自己拼。
+            for _it in items:
+                if not isinstance(_it, dict):
+                    continue
+                _s = _it.get("source")
+                if isinstance(_s, dict) and isinstance(_s.get("source"), dict):
+                    _s = _s["source"]                 # 脱掉多出来的那一层
+                    _it["source"] = _s
+                if isinstance(_s, dict):
+                    _sp = _s.get("video_path") or ""
+                    if not _sp:
+                        _sr, _rp = _s.get("source_root") or "", _s.get("relative_path") or ""
+                        # 手工拼接，避免依赖 posixpath 导入（本次就是漏导入导致的失败）
+                        _sp = (_sr.rstrip("/") + "/" + _rp.lstrip("/")) if (_sr and _rp) else (_sr or _rp)
+                    if _sp:
+                        _it["source_path"] = _sp
             _txt = json.dumps(items, ensure_ascii=False, indent=1)
             for _p in (os.path.join(jdir, _stem + ".json"), os.path.join(_bundle, _stem + ".json")):
                 with open(_p, "w", encoding="utf-8") as f:
                     f.write(_txt)
             hit = miss = 0
-            for it in items:
+            for _k, it in enumerate(items, 1):
                 fn = it.get("filename") or ""
                 src = _by_fn.get(fn)
                 if not src or not os.path.exists(src):
                     miss += 1
-                    continue
-                dst = os.path.join(img_dir, fn)
-                if os.path.exists(dst):
-                    hit += 1
-                    continue
-                try:
-                    os.link(src, dst)          # 同卷硬链接：瞬时、零额外空间
-                    hit += 1
-                except Exception:
-                    try:
-                        shutil.copy2(src, dst)
+                else:
+                    dst = os.path.join(img_dir, fn)
+                    if os.path.exists(dst):
                         hit += 1
-                    except Exception:
-                        miss += 1
+                    else:
+                        try:
+                            os.link(src, dst)          # 同卷硬链接：瞬时、零额外空间
+                            hit += 1
+                        except Exception:
+                            try:
+                                shutil.copy2(src, dst)
+                                hit += 1
+                            except Exception:
+                                miss += 1
+                if _k % 10 == 0 or _k == _n_total:
+                    _export_status_set(proj, True, "导出中… %d/%d（图片 %d）" % (_k, _n_total, hit), _k, _n_total)
             _log("[导出-选中] %s tag=%s 条=%d -> %s（图片 %d 硬链接/复制，缺 %d）"
                  % (proj, sub, len(items), os.path.join(jdir, _stem + ".json"), hit, miss))
             # 合并成一个 json（用户 2026-10-08："多个 json 合成一个"）
-            try:
-                import subprocess as _sp
-                _sp.run([sys.executable, "-u", "/opt/ad_mining/tools/_merge_export_json.py", "--dir", jdir],
-                        capture_output=True, text=True, timeout=900)
-            except Exception:
-                pass
+            # ⚠️ 2026-10-09 用户反馈"一次导出怎么冒出三个 json"：这次导出会落 ①json/<时间戳>.json
+            # ②<交付文件夹>/同名.json ③目录级 _merged.json（把**历次**导出全合在一起、越滚越大）。
+            # ③ 是误导源——它不属于本次导出。改为**默认关**（AD_EXPORT_MERGE=1 才开），
+            # 每次导出只留 1 个自己的 json（json/ 目录 + 交付文件夹各一份，同名同内容）。
+            if str(os.environ.get("AD_EXPORT_MERGE", "0")).strip().lower() in ("1", "true", "yes", "on"):
+                try:
+                    import subprocess as _sp
+                    _sp.run([sys.executable, "-u", "/opt/ad_mining/tools/_merge_export_json.py", "--dir", jdir],
+                            capture_output=True, text=True, timeout=900)
+                except Exception:
+                    pass
+            _export_status_set(proj, False, "导出完成：%d 条（图片 %d/缺 %d）" % (_n_total, hit, miss), _n_total, _n_total)
         except Exception as _e:
             _log("[导出-选中] 失败: %s" % str(_e)[:150])
+            _export_status_set(proj, False, "导出失败: %s" % str(_e)[:80], 0, _n_total)
 
     threading.Thread(target=_work, daemon=True).start()
-    return {"code": 200, "msg": "已开始后台导出到交付目录（json + 匹配原图）"}
+    return {"code": 200, "msg": "已开始后台导出到交付目录 %s（json + 匹配原图）" % _export_sub(tag), "sub": _export_sub(tag)}
 
 
 @app.post("/api/upload_batch")
@@ -3868,9 +4294,7 @@ async def upload_batch(
         raise HTTPException(status_code=400, detail="未接收到文件")
     ctx = load_project_context(project)
     os.makedirs(ctx["img_dir"], exist_ok=True)  # 网盘根下项目目录可能不存在, 确保可写
-    existing_filenames = set(
-        [os.path.basename(m.get("path", "")) for m in ctx["metadata"] if "path" in m]
-    )
+    existing_filenames = set(ctx.get("filenames") or set())   # 预建集合，避免全量遍历 metadata
     new_saved_paths = []
     for file in files:
         # 关键修复：文件名可能带有子目录相对路径（如 "夜晚/xxx.jpg" 或 "夜晚\\xxx.jpg"），
@@ -3943,6 +4367,17 @@ def _vectorize_worker(entry, project: str):
         ]
         indexed_paths = set([m["path"] for m in ctx["metadata"] if "path" in m])
         pend = [p for p in all_imgs if p not in indexed_paths]
+        # 因"跨行程重复"被丢弃的帧不在 metadata 里，必须显式排除，否则每次重跑都会再解码+判一遍
+        if _VEC_DEDUP and _VEC_DEDUP_DROP:
+            try:
+                _dropped = load_dropped(project)
+                if _dropped:
+                    _n0 = len(pend)
+                    pend = [p for p in pend if p not in _dropped]
+                    if _n0 != len(pend):
+                        _log("[去重] %s 跳过 %d 个已判为重复的帧（历史丢弃清单）" % (project, _n0 - len(pend)))
+            except Exception:
+                pass
         entry["total_count"] = len(pend)
         if not pend:
             entry["msg"] = "✅ 该项目所有图片均已完成向量化"
@@ -4010,6 +4445,31 @@ def build_index_online(project: str = Query("default")):
     threading.Thread(target=_vectorize_worker, args=(entry, ctx["name"]), daemon=True).start()
     return {"code": 200, "msg": f"已开始向量化项目 [{ctx['name']}]，进度见任务总览（可中止）"}
 # ----------------- 检索路由 -----------------
+def _siglip_text_feat(project, query, where="文本检索"):
+    """把查询文本编码成 SigLIP 特征（含显存/任务闸门）。成功返回 (feat_np, None)，失败返回 (None, err_dict)。
+
+    抽出来共用：原来的单次检索与新的大批量检索都走这一处，避免两套编码口径。
+    """
+    if siglip_model is None and _running_tag_jobs(project):
+        # AI 任务在跑：重载 SigLIP 会腾显存把正在用的 VLM 挤掉，任务反复重载 -> 明确提示而不是硬抢
+        return None, {"code": 503, "msg": "语义检索暂不可用：AI 分析任务正在运行（避免抢显存中断任务），请稍后重试或用文件名检索"}
+    if _ensure_siglip()[0] is None:   # VLM 可能占着显存把 SigLIP 卸了，这里按需重载
+        return None, {"code": 500, "msg": "SigLIP 未就绪（显存不足或模型缺失），无法做文本检索"}
+    with _gpu_slot("SigLIP " + where), torch.no_grad():
+        if siglip_model is None or siglip_processor is None:
+            # 排队期间被别的 AI 任务卸掉了：降级返回，不能硬用 None 前向（会 500）
+            return None, {"code": 503, "msg": "语义检索暂不可用：显存被 AI 任务占用（SigLIP 刚被卸载），请稍后重试"}
+        inputs = siglip_processor(
+            text=[query], return_tensors="pt", padding="max_length", max_length=64
+        ).to(DEVICE)
+        if DEVICE == "cuda":
+            with torch.cuda.amp.autocast():
+                text_feat = siglip_model.get_text_features(**inputs)
+        else:
+            text_feat = siglip_model.get_text_features(**inputs)
+        text_feat = text_feat / text_feat.norm(dim=-1, keepdim=True)
+        return text_feat.cpu().numpy().astype(np.float32), None
+
 def _clamp_topk(v, where=""):
     """限定单次检索取回条数上限。
 
@@ -4030,50 +4490,272 @@ def search_text(
     project: str = Query("default"),
     query: str = Query(..., min_length=1),
     top_k: int = 500,
+    min_score: float = Query(-1.0),     # 相似度下限：只返回 score >= 它（与 /api/search_big 同口径）
 ):
     top_k = _clamp_topk(top_k, "文本检索")
-    _log(f"[检索] 文本检索 project={project} query={query} top_k={top_k}")
+    try:
+        min_score = float(min_score)
+    except Exception:
+        min_score = -1.0
+    _log(f"[检索] 文本检索 project={project} query={query} top_k={top_k} min_score={min_score:g}")
+    import time as _tm0
+    _t_a = _tm0.time()
+    _ctx_cached = project in project_cache
     ctx = load_project_context(project)
     if ctx["index"] is None or ctx["index"].ntotal == 0:
         return {"code": 200, "results": [], "total": 0}
-    if siglip_model is None and _running_tag_jobs(project):
-        # AI 任务在跑：重载 SigLIP 会腾显存把正在用的 VLM 挤掉，任务反复重载 -> 明确提示而不是硬抢
-        return {"code": 503, "msg": "语义检索暂不可用：AI 分析任务正在运行（避免抢显存中断任务），请稍后重试或用文件名检索"}
-    if _ensure_siglip()[0] is None:   # VLM 可能占着显存把 SigLIP 卸了，这里按需重载
-        return {"code": 500, "msg": "SigLIP 未就绪（显存不足或模型缺失），无法做文本检索"}
-    with _gpu_slot("SigLIP 文本检索"), torch.no_grad():
-        if siglip_model is None or siglip_processor is None:
-            # 排队期间被别的 AI 任务卸掉了：降级返回，不能硬用 None 前向（会 500）
-            return {"code": 503, "msg": "语义检索暂不可用：显存被 AI 任务占用（SigLIP 刚被卸载），请稍后重试"}
-        inputs = siglip_processor(
-            text=[query], return_tensors="pt", padding="max_length", max_length=64
-        ).to(DEVICE)
-        if DEVICE == "cuda":
-            with torch.cuda.amp.autocast():
-                text_feat = siglip_model.get_text_features(**inputs)
-        else:
-            text_feat = siglip_model.get_text_features(**inputs)
-        text_feat = text_feat / text_feat.norm(dim=-1, keepdim=True)
-        text_np = text_feat.cpu().numpy().astype(np.float32)
+    text_np, _err = _siglip_text_feat(project, query, "文本检索")
+    if text_np is None:
+        return _err
     actual_k = min(top_k, ctx["index"].ntotal)
     with _index_lock(ctx["name"]):
         scores, indices = ctx["index"].search(text_np, actual_k)
     results = []
+    n_meta = len(ctx["metadata"])          # hoist：视图的 len() 是 COUNT(*)，别在循环里调
     for score, idx in zip(scores[0], indices[0]):
-        if 0 <= idx < len(ctx["metadata"]):
+        # min_score 语义与 /api/search_big 一致："取前 top_k 条中 ≥ 下限的"（top_k 不是合格线）
+        if float(score) < min_score:
+            continue
+        if 0 <= idx < n_meta:
             item = ctx["metadata"][idx].copy()
             item["score"] = float(f"{score:.4f}")
             results.append(item)
-    return {"code": 200, "results": results}
+    # 只在"冷加载"时记一条，便于以后排查"搜索变慢"（命中缓存时 ctx≈0s，别刷屏）
+    if not _ctx_cached:
+        _log("[检索] %s 冷加载上下文 %.1fs → 返回 %d 条" % (project, _tm0.time() - _t_a, len(results)))
+    return {"code": 200, "results": results, "total": len(results)}
+# ---------------- 大批量检索（分批排队 + 合并结果）----------------
+# 用户 2026-10-15："给 70000，你自己切 5000 一次、排队，排完给我最终结果"。
+# 与单次检索的区别：**编码只做一次**（GPU 只占那一小段），之后逐页在 FAISS(CPU) 上取，
+# 边取边写盘、单槽排队、进度可查。这样既不长时间占卡，也不把几万条同时堆在内存里。
+_SEARCH_BIG_STATUS = os.path.join(PROJECT_DIR, "workspace", "search_big_status.json")
+_search_big_lock = threading.Lock()
+_search_big_busy = [False]
+def _search_big_set(**kw):
+    try:
+        d = {}
+        if os.path.exists(_SEARCH_BIG_STATUS):
+            try:
+                d = json.load(open(_SEARCH_BIG_STATUS, encoding="utf-8")) or {}
+            except Exception:
+                d = {}
+        d.update(kw)
+        os.makedirs(os.path.dirname(_SEARCH_BIG_STATUS), exist_ok=True)
+        with open(_SEARCH_BIG_STATUS, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception:
+        pass
+# 进程重启后复位：被重启打断的批量检索会让页面永远停在"进行中"（import 时还没有任何任务，复位是安全的）
+_search_big_set(running=False, msg="（服务已重启，历史批量检索状态已复位）")
+def _rec_source_path(it):
+    """记录里的「源数据路径」：优先源视频路径 → 源目录 src_dir（图片型帧）→ 自带 source_path。
+
+    用户 2026-10-15 明确要这一列（"需要源数据路径"）—— 别再为了压体积砍它。
+    """
+    try:
+        _vs = it.get("video_source") or {}
+        if _vs.get("video_path"):
+            return _vs["video_path"]
+        if it.get("src_dir"):
+            return it["src_dir"]
+        _s = it.get("source") or {}
+        if isinstance(_s, dict):
+            if _s.get("source_path"):
+                return _s["source_path"]
+            _sr, _rp = _s.get("source_root") or "", _s.get("relative_path") or ""
+            if _sr or _rp:
+                return (_sr.rstrip("/") + "/" + _rp.lstrip("/")) if (_sr and _rp) else (_sr or _rp)
+    except Exception:
+        pass
+    return ""
+
+
+def _search_big_worker(project, query, top_k, tag, page, min_score=0.0):
+    try:
+        _search_big_set(project=project, query=query, running=True, done=0, total=top_k, msg="取项目上下文…", file=None, ts=time.time())
+        ctx = load_project_context(project)
+        n_all = int(ctx["index"].ntotal) if ctx.get("index") is not None else 0
+        if n_all == 0:
+            _search_big_set(running=False, msg="该项目索引为空")
+            return
+        top_k = min(int(top_k), n_all)
+        feat, err = _siglip_text_feat(project, query, "大批量检索")
+        if feat is None:
+            _search_big_set(running=False, msg=(err or {}).get("msg") or "SigLIP 未就绪")
+            return
+        # 必须 hoist：ctx["metadata"] 是 meta_store 视图，len() = SELECT COUNT(*)（东南亚 90 万行），
+        # 放进下面的逐条循环会变成"一页 5000 次全表计数"——实测每页因此卡 2~3 分钟（2026-10-15 py-spy 定位）。
+        n_meta = len(ctx["metadata"])
+        sub = _export_sub(tag)
+        # ⚠️ 检索产物放**独立子目录**：`json/<siglip|Dino>/search_big/`。
+        #    原来和交付物（json/<sub>/<项目>_<时间>.json）混在一起 → 任何"扫 json 目录"的自动化
+        #    都会连带看到检索结果；`tools/_merge_export_json.py`（默认模式 *.jsonl,*.json）还会把
+        #    .jsonl 边车与同名 .json 一起合并 → 重复计数。挪开后交付目录只剩交付物。
+        jdir = os.path.join(EXPORT_JSON_DIR, sub, "search_big")
+        os.makedirs(jdir, exist_ok=True)
+        fpath = os.path.join(jdir, "search_big_%s_%s.json" % (project, time.strftime("%Y%m%d_%H%M%S")))
+        # 同时写两份「好打开」的伴生文件：
+        #   .jsonl —— 一条一行，页面翻页按行偏移流式读（不必解析整份 JSON、内存平坦）
+        #   .csv   —— 扁平表格（键名只写一次），体积约 JSON 的 1/5，Excel/WPS 直接打开
+        #             ⚠️ 必须 utf-8-sig（带 BOM），否则 Excel 打开中文乱码
+        jlpath = fpath[:-5] + ".jsonl"      # 一条一行，页面分页按行偏移读
+        _n_out = [0]                        # 实际写入条数（应用 min_score 之后）
+        done = 0
+        with open(fpath, "w", encoding="utf-8") as f, open(jlpath, "w", encoding="utf-8") as _jf:
+            f.write('{\n "project": %s,\n "query": %s,\n "top_k": %d,\n "min_score": %s,\n "index_total": %d,\n "results": [\n' % (
+                json.dumps(project, ensure_ascii=False), json.dumps(query, ensure_ascii=False), top_k, min_score, n_all))
+            first = True
+            while done < top_k:
+                lim = min(page, top_k - done)
+                with _index_lock(ctx["name"]):
+                    sc, ix = ctx["index"].search(feat, done + lim)
+                sc, ix = sc[0][done:done + lim], ix[0][done:done + lim]
+                for s, i in zip(sc, ix):
+                    if 0 <= i < n_meta:
+                        _sc = float(s)
+                        if min_score > 0 and _sc < min_score:
+                            continue          # 相似度低于下限 → 不写（"只展示符合需求的"）
+                        _m = dict(ctx["metadata"][i])
+                        # 字段：filename / score / path / source_path / video_filename（用户口径）
+                        #   score —— 相似度：页面要显示「Match」、要排序与阈值过滤，**不能砍**（砍了页面直接崩）
+                        #   id    —— 页面缩略图走 /api/image/<项目>/<id>，缺了列表图会挂
+                        _vs = _m.get("video_source") or {}
+                        _slim = {
+                            "filename": _m.get("filename") or "",
+                            "score": round(_sc, 4),
+                            "path": _m.get("path") or "",
+                            "source_path": _rec_source_path(_m),      # 源数据路径（用户指定必须有）
+                            "video_filename": _vs.get("video_filename") or "",
+                            "id": _m.get("id"),
+                        }
+                        # .json 按**标准缩进**写（每个字段一行，用户 2026-10-15："为啥只有一行，没有列"）；
+                        # 边车 .jsonl 仍一条一行（分页按行偏移读，绝不能带换行）
+                        if not first:
+                            f.write(",\n")
+                        f.write("  " + json.dumps(_slim, ensure_ascii=False, indent=1).replace("\n", "\n  "))
+                        _jf.write(json.dumps(_slim, ensure_ascii=False) + "\n")
+                        _n_out[0] += 1
+                        first = False
+                done += lim
+                f.flush()
+                _search_big_set(running=True, done=done, total=top_k, msg="已取 %d/%d（%.0f%%）" % (done, top_k, 100.0 * done / max(1, top_k)), file=fpath)
+                time.sleep(0.05)     # 让出 CPU/IO：别把判定/向量化挤住（本功能是"排队跑"）
+            f.write("\n ]\n}\n")
+        _search_big_set(running=False, done=top_k, total=top_k,
+                         msg="完成：写入 %d 条（相似度下限 %.4f，取前 %d 条中）→ %s" % (_n_out[0], min_score, top_k, fpath),
+                         file=fpath, jsonl=jlpath, n=_n_out[0])
+        _log("[检索] 大批量检索 %s query=%s top_k=%d min_score=%.4f → 写入 %d 条 → %s"
+             % (project, query, top_k, min_score, _n_out[0], fpath))
+    except Exception as _e:
+        _search_big_set(running=False, msg="失败: %s" % str(_e)[:160])
+    finally:
+        with _search_big_lock:
+            _search_big_busy[0] = False
+@app.post("/api/search_big")
+def search_big(project: str = Form("default"), query: str = Form(...), top_k: int = Form(5000), tag: str = Form("siglip"),
+                min_score: float = Form(0.0)):
+    """大批量检索：允许远超单次上限的 top_k（默认上限 AD_SEARCH_BIG_MAX=200000），后台分批跑。
+
+    `min_score` = 相似度下限（默认 0 = 不过滤）：只把相似度 ≥ 它的结果写进文件/给页面看。
+    为什么要它：**top_k 的语义是"按相似度取前 K 条"，不是"合格线以上"** —— 尾部大量只是沾边的噪声。"""
+    cap = _env_int("AD_SEARCH_BIG_MAX", 200000, lo=5000)
+    top_k = max(1, min(int(top_k or 0), cap))
+    page = _env_int("AD_SEARCH_TOPK_MAX", 5000, lo=100)     # 每批条数沿用单次上限
+    with _search_big_lock:
+        if _search_big_busy[0]:
+            return {"code": 409, "msg": "已有大批量检索在跑（单槽排队），进度见页面提示"}
+        _search_big_busy[0] = True
+    try:
+        min_score = float(min_score or 0.0)
+    except Exception:
+        min_score = 0.0
+    if min_score < 0:
+        min_score = 0.0
+    threading.Thread(target=_search_big_worker, args=(project, query, top_k, tag, page, min_score), daemon=True).start()
+    _log("[检索] 大批量检索开始 project=%s query=%s top_k=%d（每批 %d）min_score=%.4f" % (project, query, top_k, page, min_score))
+    return {"code": 200, "msg": "已开始大批量检索：%d 条（相似度下限 %.4f），按每批 %d 条排队处理，进度见页面提示"
+            % (top_k, min_score, page), "top_k": top_k, "page": page, "min_score": min_score}
+@app.get("/api/search_big/page")
+def search_big_page(file: str = Query(...), offset: int = Query(0), limit: int = Query(30)):
+    """按页读「大批量检索结果文件」。**不重跑检索**（不占 GPU），与交付文件逐条一致。
+
+    file 只接受交付 json 目录下的**文件名**（或其绝对路径），拒绝任何目录穿越。
+    优先读 `.jsonl` 边车（一条一行，按行偏移流式读）；没有边车就解析整份 .json 再切片。
+    """
+    try:
+        base = os.path.realpath(EXPORT_JSON_DIR)
+        cand = file if os.path.isabs(file) else None
+        if cand is None:
+            # 只给文件名时，先在 siglip/Dino 两个子目录里找
+            for _sub in ("siglip", "Dino"):
+                for _cand in (os.path.join(base, _sub, "search_big", file),
+                              os.path.join(base, _sub, file)):
+                    if os.path.exists(_cand):
+                        cand = _cand
+                        break
+                if cand is not None:
+                    break
+        if cand is None:
+            cand = os.path.join(base, file)
+        rp = os.path.realpath(cand)
+        if not (rp == base or rp.startswith(base + os.sep)):
+            return {"code": 400, "msg": "路径不在交付 json 目录内，拒绝读取"}
+        offset = max(0, int(offset or 0))
+        limit = max(1, min(int(limit or 30), 1000))     # 单页上限 1000，防一次拉太多
+        # ① 优先 .jsonl 边车（流式按行）
+        jl = rp[:-5] + ".jsonl" if rp.endswith(".json") else rp
+        src = jl if os.path.exists(jl) else (rp if os.path.exists(rp) else None)
+        if src is None:
+            return {"code": 404, "msg": "结果文件不存在（可能已被清理）"}
+        if src.endswith(".jsonl"):
+            out = []
+            with open(src, "r", encoding="utf-8") as f:
+                for _i, line in enumerate(f):
+                    if _i < offset:
+                        continue
+                    if len(out) >= limit:
+                        break
+                    line = line.strip()
+                    if line:
+                        try:
+                            out.append(json.loads(line))
+                        except Exception:
+                            pass
+            return {"code": 200, "results": out, "offset": offset, "limit": limit, "source": os.path.basename(src)}
+        # ② 老结果：解析整份 json 再切片（慢一点；新检索都会写边车）
+        try:
+            if os.path.getsize(src) > 400 * 1024 * 1024:
+                return {"code": 400, "msg": "结果文件过大（>400MB），请用 .jsonl 边车或直接下载文件"}
+            with open(src, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except Exception as _e:
+            return {"code": 500, "msg": "结果文件解析失败: %s" % str(_e)[:120]}
+        items = d.get("results") if isinstance(d, dict) else d
+        items = items or []
+        return {"code": 200, "results": items[offset:offset + limit], "total": len(items),
+                "offset": offset, "limit": limit, "source": os.path.basename(src)}
+    except Exception as _e:
+        return {"code": 500, "msg": "分页读取失败: %s" % str(_e)[:150]}
+@app.get("/api/search_big/status")
+def search_big_status():
+    try:
+        d = json.load(open(_SEARCH_BIG_STATUS, encoding="utf-8")) or {}
+    except Exception:
+        d = {}
+    return {"code": 200, **d}
 @app.post("/api/search_by_filename")
 def search_by_filename(project: str = Form("default"), filename_query: str = Form(...)):
     _log(f"[检索] 文件名检索 project={project} query={filename_query}")
     ctx = load_project_context(project)
-    results = [
-        m
-        for m in ctx["metadata"]
-        if filename_query.lower() in m.get("filename", "").lower()
-    ]
+    _mdb = ctx.get("meta_db")
+    if _mdb is not None:
+        results = _mdb.search_filenames(ctx["name"], filename_query)   # SQL 粗筛，不物化全量
+    else:
+        results = [
+            m
+            for m in ctx["metadata"]
+            if filename_query.lower() in m.get("filename", "").lower()
+        ]
     return {"code": 200, "results": results}
 @app.post("/api/search_by_external_image")
 async def search_by_external_image(
@@ -4278,7 +4960,7 @@ def delete_and_sync(project: str = Form("default"), image_ids: str = Form(...)):
         else:
             remaining_paths.append(m["path"])
     with _project_lock(ctx["name"]):
-        ctx["metadata"] = []
+        _replace_metadata(ctx, [])   # 先清空（SQLite 模式下清库，别只清内存）
         ctx["index"] = (
             faiss.IndexFlatIP(FEAT_DIM)
             if (not LITE_MODE and faiss is not None)
@@ -5013,6 +5695,14 @@ def _fine_digit_fill(project, ids):
         return 0
     if not _ensure_fine():
         return 0
+    # 高分辨率帧全量并行解码会把 500 张 ndarray 同时留在内存：5312×2988 BGR
+    # 单张约 45MB，理论峰值可超过 20GB。按小块递归处理，模型与输入完全不变，只限制驻留帧数。
+    _mem_chunk = _env_int("AD_FINE_PRELOAD_CHUNK", 8, lo=2, hi=32)
+    if len(todo) > _mem_chunk:
+        _done = 0
+        for _st in range(0, len(todo), _mem_chunk):
+            _done += _fine_digit_fill(project, [x[0] for x in todo[_st:_st + _mem_chunk]])
+        return _done
     n = 0
     # ⚡ 并行预读（2026-10-07 提速）：原来这里是**逐帧串行 cv2.imread**，网盘实测 **33ms/帧**，
     #    500 帧光读图就 16.5 秒（占本阶段 ~40%）。检测的前两路早就是 `_preload_*` 并行读，
@@ -6249,19 +6939,21 @@ def _parse_vlm_structured(text: str, meta_out: dict = None) -> dict:
             if tag not in tags and tag != "无":
                 tags.append(tag)
     return result
-def _find_db_asset(project: str, image_id: int):
+def _find_db_asset(project: str, image_id: int, project_id: int = None):
     """直接按 vector_id 从数据库定位 Asset（不依赖 JSON 兼容层）"""
     from db_service import get_project, Asset
     db = get_db_session()
     try:
-        proj = get_project(db, project)
-        if not proj:
-            db.close()
-            return None, None, None
+        if project_id is None:
+            proj = get_project(db, project)
+            if not proj:
+                db.close()
+                return None, None, None
+            project_id = proj.id
         asset = (
             db.query(Asset)
             .filter(
-                Asset.project_id == proj.id,
+                Asset.project_id == project_id,
                 Asset.vector_id == int(image_id),
             )
             .first()
@@ -6271,7 +6963,7 @@ def _find_db_asset(project: str, image_id: int):
             asset = (
                 db.query(Asset)
                 .filter(
-                    Asset.project_id == proj.id,
+                    Asset.project_id == project_id,
                     Asset.asset_id == str(image_id),
                 )
                 .first()
@@ -7115,6 +7807,7 @@ def asset_info(project: str = Query("default"), image_id: int = Query(...)):
 _ai_pipeline_cancel = set()  # 存 Job.id
 _ai_pipeline_pause = set()
 _pipeline_lock = threading.Lock()
+_pipeline_submit_lock = threading.Lock()  # 提交入口防并发穿透；GPU 检测全局只能有一个重任务
 def _pipeline_cancel_signals():
     with _pipeline_lock:
         return set(_ai_pipeline_cancel), set(_ai_pipeline_pause)
@@ -7534,6 +8227,177 @@ def _joint_infer_group(project: str, project_id, group: dict) -> dict:
     except Exception as _e:
         _log(f"[Pipeline] 联合打标某组失败(跳过该组): {_e}")
     return out, _meta2
+
+def _det_db_path():
+    """检测库文件路径（DetStore 的 workspace/detections.db）。
+
+    ⚠️ 不是 settings.db_path()（那是主库 mining.db）—— 检测记录在 DET_STORE_FILE 里，
+    两者别搞混（2026-10-09 我第一版就取错成主库，直接报 no such table: det）。
+    """
+    return DET_STORE_FILE
+
+def _project_name_of_id(db, project_id):
+    """项目 id → 项目名。检测库按**项目名**存，这里必须返回名字。"""
+    try:
+        from sqlalchemy import text as _text
+        row = db.execute(_text("select name from projects where id=:i"), {"i": project_id}).fetchone()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+def _list_not_in_detstore(project_name, candidates):
+    """候选 id 里**检测库里还没有记录**的那些（分块查 fid 列，不加载 rec）。
+
+    ⚠️ 不要再拿 `detections_cache[项目]` 去逐个探（fid in sub）—— DetStore 内存只留 LRU 5 万帧，
+    探测会给每帧把整条记录读进 LRU（90 万帧会灌回几百 MB，把内存改造的收益吃回去）。
+    只 select fid 是轻量的；分块避免一次把 90 万个 fid 变成 Python 集合。
+    ⚠️ 分块大小必须 ≤ SQLite 的变量上限：标准编译是 **32766**，每条 SQL 还有 1 个 project 参数，
+    所以取 30000（30001 个变量）留足余量。曾写 50000 —— 在 Debian 版 SQLite（上限 25 万）不炸，
+    但在标准版 SQLite（上限 32766，如本地开发机）上候选 >32766 帧会抛 `too many SQL variables`
+    （2026-10-09 回归套件在本地测出，服务器实测不触发）。**别为了"少几次查询"把块调大**。
+    """
+    import sqlite3 as _sq
+    _CHUNK = 30000
+    cand = [int(v) for v in candidates]
+    if not cand:
+        return []
+    out = []
+    db = _sq.connect(_det_db_path())
+    try:
+        for i in range(0, len(cand), _CHUNK):
+            part = cand[i:i + _CHUNK]
+            ph = ",".join("?" * len(part))
+            have = {int(r[0]) for r in db.execute(
+                "select fid from det where project=? and fid in (%s)" % ph,
+                [project_name] + [str(x) for x in part])}
+            out.extend([x for x in part if x not in have])
+    finally:
+        db.close()
+    return out
+
+def _yolo_pending_sql(db, project_id, image_ids=None):
+    """待检帧的**唯一判据**（worker 选待检 / 选帧入口都必须走这里）。
+
+    ⚠️ 判据 = 检测库里有没有这帧的记录，**不是** assets.detections 那列。
+    那列是旧版批量流水线写的，早就和真正在用的检测记录（workspace/detections.db，
+    AD_DET_STORE=sqlite）漂移了：实测南美 82.6 万行里 2.28 万行、东南亚 90.2 万行里 24.9 万行
+    是**空数组占位**，而检测库里这些帧全都有记录。
+
+    别再按"空数组 = 待检"来判（2026-10-08 的教训）：那次把 24.9 万帧翻成"待检"，
+    加上服务重启自动续跑（_auto_resume_interrupted 会重发 TAG 检测），
+    一夜之间反复拉起二十多万帧的重检测任务（跑满 4 小时、结果还一条落不进去）。
+    检测库才是真源——判定/前端读的都是它。
+
+    返回：项目名解析不到或检测库不可用时返回 None（调用方回退旧行为）。
+    """
+    import sqlite3 as _sq
+    if image_ids is None:
+        return None            # 全量待检需遍历全部资产，不在本函数职责内（调用方不做全量）
+    pname = _project_name_of_id(db, project_id)
+    if not pname:
+        return None
+    try:
+        with _sq.connect(_det_db_path()) as _c:
+            _c.execute("select 1 from det limit 1")
+    except Exception:
+        return None            # 检测库不可用（如仍走 JSON 模式）→ 调用方回退
+    return _list_not_in_detstore(pname, image_ids)
+
+def _select_pending_yolo_ids(db, project_id, image_ids=None):
+    """待检帧（供 worker 增量检测用）：检测库里没有记录的帧。"""
+    pending = _yolo_pending_sql(db, project_id, image_ids)
+    if pending is not None:
+        return pending
+    # 检测库不可用（JSON 模式）时回退：都当待检（宁可多跑，不静默漏检）。
+    _log("[Pipeline] 检测库不可用，待检判定退化为全量检测（可能重复检测已有记录的帧）")
+    return list(image_ids) if image_ids is not None else []
+
+def _persist_yolo_results_batch(db, project_id, results, query_chunk=800):
+    """批量合并并保存 YOLO 结果：assets.detections + 检测库（workspace/detections.db）。
+
+    两处都要写：assets 列供批次内部打分/前置读，检测库是判定/前端的真源，
+    也是 _yolo_pending_sql 判"已检测"的依据 —— 只写一处会让选帧把刚检测过的帧再选一遍。
+    """
+    from models import Asset
+    parsed = {}
+    hits = set()
+    for id_str, result in (results or {}).items():
+        try:
+            image_id = int(id_str)
+        except (TypeError, ValueError):
+            continue
+        detections = [
+            {"label": label, "confidence": float(confidence), "box": box}
+            for label, confidence, box in zip(
+                result.get("labels") or [], result.get("scores") or [], result.get("boxes") or [])
+        ]
+        parsed[image_id] = detections
+        if detections:
+            hits.add(image_id)
+    if not parsed:
+        return hits, 0
+    image_ids = list(parsed)
+    updates = []
+    step = max(1, int(query_chunk))
+    for start in range(0, len(image_ids), step):
+        chunk = image_ids[start:start + step]
+        rows = db.query(Asset.id, Asset.vector_id, Asset.detections).filter(
+            Asset.project_id == project_id, Asset.vector_id.in_(chunk)).all()
+        for asset_pk, vector_id, existing in rows:
+            merged = dict(existing or {})
+            merged["yolo"] = parsed[vector_id]
+            updates.append({"id": asset_pk, "detections": merged})
+    if updates:
+        db.bulk_update_mappings(Asset, updates)
+    db.commit()
+    # 同步进检测库（真源）。合并写：别把同帧的 sign/dino 等字段冲掉。
+    try:
+        _pname = _project_name_of_id(db, project_id)
+        if _pname and not isinstance(detections_cache, dict):
+            _sub = detections_cache.setdefault(_pname, {})
+            for iid, dets in parsed.items():
+                _rec = dict(_sub.get(str(iid)) or {})
+                _rec.setdefault("image_id", iid)
+                _rec["yolo"] = dets
+                _sub[str(iid)] = _rec
+            _persist_detections()
+    except Exception as _e:
+        _log("[Pipeline] 检测库同步失败(不影响 assets 落库): %s" % str(_e)[:120])
+    # 第二个返回值 = 库里真正找到并写入的帧数，**不含 0 检测结果的帧**（那些帧从不进 updates）。
+    # 调用方别拿它和 len(results) 比 —— 有帧没检出目标时那是正常差值，不是"帧没找到"。
+    return hits, len(updates)
+
+def _select_detection_hit_ids(db, project_id, image_ids=None):
+    """在 SQLite 内筛出有 YOLO/DINO 命中的帧，避免加载全项目检测 JSON。"""
+    from sqlalchemy import text as _text
+    rows = db.execute(_text(
+        "select vector_id from assets where project_id=:p and ("
+        "coalesce(json_array_length(json_extract(detections, '$.yolo')), 0) > 0 or "
+        "coalesce(json_array_length(json_extract(detections, '$.dino')), 0) > 0)"),
+        {"p": project_id})
+    hits = {r[0] for r in rows}
+    return hits if image_ids is None else hits.intersection(image_ids)
+
+def _set_asset_decision(asset, decision_status, reason, score):
+    """直接更新已加载的 Asset，避免 update_asset_decision 再查询同一帧。"""
+    from datetime import datetime as _datetime
+    from models import AssetStatus as _AS, DecisionStatus as _DS
+    if isinstance(decision_status, str):
+        try:
+            decision_status = _DS(decision_status)
+        except ValueError:
+            decision_status = _DS.REVIEW
+    asset.decision_status = decision_status
+    asset.decision_reason = reason
+    asset.decision_score = score
+    if decision_status == _DS.AUTO_PASS:
+        asset.status = _AS.APPROVED
+    elif decision_status == _DS.FILTER:
+        asset.status = _AS.FILTERED
+    else:
+        asset.status = _AS.REVIEW
+    asset.updated_at = _datetime.utcnow()
+
 def _ai_batch_worker(
     job_pk: int,
     project: str,
@@ -7573,12 +8437,8 @@ def _ai_batch_worker(
                 _dbp = get_db_session()
                 try:
                     _pj = _gp(_dbp, project)
-                    _want = set(image_ids)
-                    detect_todo = [
-                        a.vector_id
-                        for a in _dbp.query(Asset).filter(Asset.project_id == _pj.id).all()
-                        if a.vector_id in _want and not (a.detections or {}).get("yolo")
-                    ] if _pj is not None else list(image_ids)
+                    detect_todo = _select_pending_yolo_ids(
+                        _dbp, _pj.id, image_ids) if _pj is not None else list(image_ids)
                 finally:
                     _dbp.close()
                 _log(
@@ -7628,23 +8488,15 @@ def _ai_batch_worker(
                     # 每批就把结果落库：中断后已检测过的帧不会白做
                     _dbw = get_db_session()
                     try:
-                        for id_str, r in (resp.get("results") or {}).items():
-                            try:
-                                iid = int(id_str)
-                            except Exception:
-                                continue
-                            dets = []
-                            for lb, cf, bx in zip(r.get("labels") or [], r.get("scores") or [], r.get("boxes") or []):
-                                dets.append({"label": lb, "confidence": float(cf), "box": bx})
-                            if dets:
-                                yolo_hits.add(iid)
-                            a = _dbw.query(Asset).filter(Asset.project_id == _pj.id, Asset.vector_id == iid).first()
-                            if a is None:
-                                continue
-                            dd = dict(a.detections or {})
-                            dd["yolo"] = dets
-                            a.detections = dd
-                        _dbw.commit()
+                        _batch_hits, _saved = _persist_yolo_results_batch(
+                            _dbw, _pj.id, resp.get("results") or {})
+                        yolo_hits.update(_batch_hits)
+                        # "库里没找到的帧" = 这一批里有检测结果、但没进 updates 的（_saved 不含 0 检测帧）
+                        _todo_save = sum(
+                            1 for _r in (resp.get("results") or {}).values()
+                            if _r.get("labels") or _r.get("scores") or _r.get("boxes"))
+                        if _saved != _todo_save:
+                            _log(f"[Pipeline] 检测结果落库 {_saved}/{_todo_save}，部分帧未找到")
                     finally:
                         _dbw.close()
                 _update_job_progress(job_pk, total, total, f"YOLO 检测完成 {_done}/{len(detect_todo)}")
@@ -7764,12 +8616,8 @@ def _ai_batch_worker(
                 try:
                     _pjh = _gp_h(_dbh, project)
                     if _pjh is not None:
-                        _want = set(image_ids)
-                        for _a in _dbh.query(Asset).filter(Asset.project_id == _pjh.id).all():
-                            if _a.vector_id in _want:
-                                _dd = _a.detections or {}
-                                if _dd.get("yolo") or _dd.get("dino"):
-                                    hit_ids.add(_a.vector_id)
+                        hit_ids.update(_select_detection_hit_ids(
+                            _dbh, _pjh.id, image_ids))
                 finally:
                     _dbh.close()
                 _log(f"[Pipeline] 待VLM帧数={len(hit_ids)}/{len(image_ids)}（含历史检测记录）")
@@ -7813,6 +8661,13 @@ def _ai_batch_worker(
                 _log(f"[Pipeline] 片段联合打标整体失败，退回逐帧模式: {_e}")
                 joint_groups = []
                 joint_member_of = {}
+        _db_project = get_db_session()
+        try:
+            from db_service import get_project as _gp_worker
+            _worker_project = _gp_worker(_db_project, project)
+            _worker_project_id = _worker_project.id if _worker_project else None
+        finally:
+            _db_project.close()
         for pos, img_id in enumerate(image_ids, 1):
             cancel_set, pause_set = _pipeline_cancel_signals()
             if job_pk in cancel_set:
@@ -7843,7 +8698,8 @@ def _ai_batch_worker(
                     if not _tags2:
                         _log(f"[Pipeline] 段 {_gi + 1}/{len(joint_groups)} 未产出有效标签，"
                              f"该段帧回退逐帧 VLM")
-            asset, _ctx, adb = _find_db_asset(project, img_id)
+            asset, _ctx, adb = _find_db_asset(
+                project, img_id, project_id=_worker_project_id)
             if adb is None or asset is None:
                 skipped.append(img_id)
                 continue
@@ -7857,10 +8713,8 @@ def _ai_batch_worker(
                         and img_id not in joint_tags):
                     # 无检测目标帧: 跳过 VLM(省算力), 直接免人工通过
                     # 注意：若该帧属于某个已做片段级打标的片段，则不跳过（要用片段标签）
-                    from db_service import update_asset_decision as _uad0
-                    _uad0(
-                        adb, asset.asset_id, "AUTO_PASS", "无检测目标(免VLM直通)", None
-                    )
+                    _set_asset_decision(
+                        asset, "AUTO_PASS", "无检测目标(免VLM直通)", None)
                     adb.commit()
                     processed_ok += 1
                     continue
@@ -7937,14 +8791,8 @@ def _ai_batch_worker(
                 else:
                     final_st = "REVIEW"
                     final_rs = "AI分%d<%d 需人工" % (ai_score, AUTO_PASS_SCORE)
-                from db_service import update_asset_decision as _uad1
-                _uad1(
-                    adb,
-                    asset.asset_id,
-                    final_st,
-                    final_rs,
-                    (round(ai_score / 100.0, 4)),
-                )
+                _set_asset_decision(
+                    asset, final_st, final_rs, round(ai_score / 100.0, 4))
                 try:
                     _md = dict(asset.asset_metadata or {})
                     _md["ai_score"] = ai_score
@@ -8011,6 +8859,7 @@ def _ai_batch_worker(
         except Exception as _e:
             _log(f"[Pipeline] 段级判定接力失败(不影响任务): {_e}")
 _JOB_LIVE = {}   # job_pk(str) -> {"processed","total","stage","t"}：批量 worker 的实时 x/y 明细
+_JOB_DB_PROGRESS_AT = {}  # job_pk -> 上次持久化时间；内存进度仍逐帧更新
 def _job_live(pk=None, pos=None, total=None, stage=None):
     """DB Job 的实时进度明细（读/写同一个函数：传 pos 就是写，不传就是读）。
 
@@ -8074,6 +8923,12 @@ def _job_set(
 def _update_job_progress(pk: int, pos: int, total: int, stage: str):
     """更新 DB Job 进度(批量 worker 用)"""
     _job_live(pk, pos, total, stage)   # 内存明细：任务总览要 x/y，不只百分比
+    _now = time.monotonic()
+    _key = str(pk)
+    _last = _JOB_DB_PROGRESS_AT.get(_key, 0.0)
+    if pos not in (0, total) and _now - _last < 1.0:
+        return
+    _JOB_DB_PROGRESS_AT[_key] = _now
     try:
         _job_set(
             pk,
@@ -8082,6 +8937,8 @@ def _update_job_progress(pk: int, pos: int, total: int, stage: str):
         )
     except Exception:
         pass
+    if pos == total:
+        _JOB_DB_PROGRESS_AT.pop(_key, None)
 def _auto_resume_interrupted():
     """重启后自动续跑"被重启打断"的抽帧任务（AD_AUTO_RESUME=0 关闭）。
 
@@ -8103,18 +8960,50 @@ def _auto_resume_interrupted():
         db = get_db_session()
         try:
             cut = _dt.utcnow() - _td(days=7)
-            # ⚠️ 项目名以 jobs.project_id 关联为权威（payload 历史上不存 project，
-            # 曾导致南美的任务被续跑到 default —— 2026-09-19 事故）
+            # 过滤条件（2026-10-27 改过，别再改回只看 error 标记）：
+            # 旧写法是 `~Job.error.like("%已自动续跑%")`，意图是"续过一次就不再续"，但它有个断链：
+            #   job A 被打断 → 续跑出 job B，并把 **A** 标成"已自动续跑"；
+            #   若 B 又被 OOM 打断，B 是全新行、error 是纯"服务重启中断"，本应被续 —— 这没问题；
+            #   但如果 B 也曾被续跑过（A→B→C 连锁），B 就带着"已自动续跑"，**C 被这条过滤排除**。
+            #   2026-10-27 实测：473 带"已自动续跑"，它的后继若再断就永远续不上（连续两次 OOM 即断链）。
+            # 改法：**不按历史标记排除**，改为"该状态是否为当前最新" ——
+            #   ① 只看最近 7 天；② 同一 job_id 取最新一行（job_id 相同=同一任务的重发）；
+            #   ③ 该项目的 TAG 任务若已经有一个 RUNNING/PENDING 的，就不再重复提（这才是真正要防的"反复触发"）。
+            # 「已自动续跑」标记仍然写（留痕 + 人工排查方便），只是不再当过滤条件用。
             rows = (db.query(Job, Project.name)
                     .join(Project, Job.project_id == Project.id)
                     .filter(Job.job_type.in_([JobType.EXTRACT, JobType.TAG]),
                             Job.error.like("%服务重启中断%"),
-                            ~Job.error.like("%已自动续跑%"),   # 已续跑过的不重提（防反复触发）
                             Job.created_at >= cut)
                     .order_by(Job.created_at.desc()).all())
+            # 已在跑（RUNNING/PENDING）的任务所在项目 —— 这些项目不再重复提交（替代旧的"标记排除"）
+            from models import JobStatus as _JSRS
+            _active_proj = set()
+            try:
+                for _pj, in (db.query(Job.project_id)
+                             .filter(Job.status.in_([_JSRS.RUNNING, _JSRS.PENDING]))
+                             .all()):
+                    if _pj is not None:
+                        _active_proj.add(_pj)
+            except Exception:
+                pass
             if not rows:
                 _log("[续跑] 无被重启打断的抽帧任务")
                 return
+            # 同一 job_id 只认最新一行（job_id 相同 = 同一任务被重发过；旧行是历史，不必再续）
+            _seen_jid = set()
+            _uniq = []
+            for j, _pname in rows:
+                _jkey = (j.job_id, j.project_id)
+                if j.job_id and _jkey in _seen_jid:
+                    continue
+                _seen_jid.add(_jkey)
+                # 该项目已有 RUNNING/PENDING 任务 → 不重复提（旧标记过滤想解决的就是这件事）
+                if j.project_id in _active_proj:
+                    _log(f"[续跑] {_pname} 已有在跑任务，跳过（不重复提交）")
+                    continue
+                _uniq.append((j, _pname))
+            rows = _uniq
             seen, todo = set(), []
             for j, _pname in rows:
                 if j.job_type == JobType.TAG:
@@ -8252,8 +9141,28 @@ def pipeline_run_ai_batch(
     帧级检测不经过 VLM，不受此规则约束。
     """
     from db_service import create_job
-    from models import JobType, Asset, AssetStatus
+    from models import Job, JobType, JobStatus, Asset, AssetStatus
     preset = preset if isinstance(preset, str) and preset else "balanced"
+    if not _pipeline_submit_lock.acquire(blocking=False):
+        return {"code": 409, "msg": "另一个检测任务正在提交，请稍后再试"}
+    try:
+        # 手工入口也必须服从资源仲裁；原来只有自动链路检查，手工点击可与抽帧/向量化叠加。
+        if _pipeline_busy():
+            return {"code": 409, "msg": "抽帧或向量化正在运行，检测任务已排队保护，请稍后提交"}
+        _avail = _mem_avail_mb()
+        if _avail is not None and _avail < 6144:
+            return {"code": 503, "msg": "可用内存仅 %.1fGB，低于检测安全线 6GB，本次未启动" % (_avail / 1024.0)}
+        return _pipeline_run_ai_batch_admitted(
+            project, image_ids, preset, detect_first, dino_enhance,
+            only_unprocessed, joint_frames, clip_size, vlm_confirm)
+    finally:
+        _pipeline_submit_lock.release()
+def _pipeline_run_ai_batch_admitted(
+    project, image_ids, preset, detect_first, dino_enhance,
+    only_unprocessed, joint_frames, clip_size, vlm_confirm,
+):
+    from db_service import create_job
+    from models import Job, JobType, JobStatus, Asset, AssetStatus
     ids_in = []
     for s in str(image_ids or "").replace(" ", "").split(","):
         if s.isdigit():
@@ -8264,6 +9173,16 @@ def pipeline_run_ai_batch(
         proj = _ensure_db_project(db, project)
         if proj is None:
             return {"code": 500, "msg": "数据库未就绪"}
+        active = db.query(Job).filter(
+            Job.job_type == JobType.TAG,
+            Job.status.in_([JobStatus.RUNNING, JobStatus.PENDING]),
+        ).order_by(Job.created_at.desc()).first()
+        if active is not None:
+            return {
+                "code": 409,
+                "msg": "已有检测任务运行中（job %s），为防GPU争抢与重复写入，本次未启动" % active.id,
+                "job_id": str(active.id),
+            }
         # ⚠️ 绝不能用 db.query(Asset).all() 全量加载 ORM 对象：82.5 万行、每行带 detections
         # JSON，实测吃 25GB 内存 → OOM Killer 杀掉整个服务（2026-09-20 循环 5 次）。
         # 改成 SQL 侧只取 vector_id，内存占用从 GB 级降到 MB 级。
@@ -8271,10 +9190,13 @@ def pipeline_run_ai_batch(
         _total = db.execute(_text("select count(*) from assets where project_id=:p"),
                             {"p": proj.id}).scalar() or 0
         if only_unprocessed:
-            # "检测过"的判据 = 行里出现过 yolo 键（含空数组 = 检测过但无目标，不该重跑）
-            picked = [r[0] for r in db.execute(_text(
-                "select vector_id from assets where project_id=:p and "
-                "(detections is null or detections not like '%\"yolo\"%')"), {"p": proj.id})]
+            # "检测过"的判据 = **检测库**（workspace/detections.db）里有没有这帧，不是 assets 列。
+            # 那列漂移过：空数组占位被当成"没检测"→ 2026-10-08 一次性选出 24.9 万帧假待检，
+            # 叠加"重启自动续跑"反复拉起重检测任务。详见 _yolo_pending_sql 的注释。
+            _all_vids = [r[0] for r in db.execute(_text(
+                "select vector_id from assets where project_id=:p"), {"p": proj.id})]
+            _pname_sel = _project_name_of_id(db, proj.id) or (proj.name if hasattr(proj, "name") else project)
+            picked = _list_not_in_detstore(_pname_sel, _all_vids)
             if not whole_project:
                 _want = set(ids_in)
                 picked = [v for v in picked if v in _want]
@@ -9026,7 +9948,7 @@ def _route_delivery(project, fmt, result, export_id, tag="siglip"):
         return
     _ts = time.strftime("%Y%m%d_%H%M%S")
     # 按类型进子目录（用户已建 test/json/siglip 与 test/json/Dino）——大小写与用户目录一致
-    _sub = "Dino" if str(tag).lower().startswith("dino") else "siglip"
+    _sub = _export_sub(tag)
     _jdir = os.path.join(EXPORT_JSON_DIR, _sub)
     _ddir = os.path.join(EXPORT_DELIVERY_DIR, _sub)
     os.makedirs(_jdir, exist_ok=True)
@@ -9954,9 +10876,11 @@ def search_fusion(
     ctx = load_project_context(project)
     meta = ctx.get("metadata", [])
     items = []
+    _mdb = ctx.get("meta_db")
+    _got = _mdb.get_many(project, [r["id"] for r in results]) if _mdb is not None else None
     for r in results:
-        if 0 <= r["id"] < len(meta):
-            it = dict(meta[r["id"]])
+        if (0 <= r["id"] < len(meta)) if _mdb is None else (r["id"] in _got):
+            it = dict(meta[r["id"]] if _mdb is None else _got[r["id"]])
             it["score"] = r["score"]
             it["semantic_score"] = r["semantic_score"]
             it["tag_hit"] = r["tag_hit"]
@@ -10066,10 +10990,19 @@ def search_fusion(
         # 南美 40 万帧 × 200 段 = 8000 万次比较（段级命中后一次能出上百段，这里会明显卡）。
         # 先建一次 id→行 的索引，整体从 O(段数×帧数) 降到 O(帧数)。
         _meta_by_id = {}
-        for _m in meta:
-            _mid = _m.get("id")
-            if isinstance(_mid, int):
-                _meta_by_id.setdefault(_mid, _m)
+        if _mdb is not None:
+            # 落库模式：只取要用的那些代表帧 id，不物化全表
+            _want_ids = set()
+            for _k in _order:
+                _fids = _grouped[_k]["segment"]["frame_ids"]
+                if _fids:
+                    _want_ids.add(_fids[len(_fids) // 2])
+            _meta_by_id = _mdb.get_many(project, list(_want_ids))
+        else:
+            for _m in meta:
+                _mid = _m.get("id")
+                if isinstance(_mid, int):
+                    _meta_by_id.setdefault(_mid, _m)
         for _k in _order:
             _g = _grouped[_k]
             _g.pop("_best", None)
@@ -10549,6 +11482,18 @@ except Exception:  # 缺 torch 等依赖时进入轻量模式，避免整个应�
     build_clips_from_metadata = load_clips = save_clips = update_clip_result = None
     set_clip_decision = mark_clip_error = None
     predict_clip = None
+@app.post("/api/clips/judge")
+def clips_judge_start(project: str = Form("default")):
+    """手动触发一轮段级判定（后台线程；单飞锁；轮内预算 45 分钟，跑不完由外部再拉起）。
+
+    为什么需要这个接口：`_maybe_auto_clip_judge` **只在【检测结束时】被调用一次**（见检测收尾），
+    而像欧洲这种新切出上万段的任务，一轮 45 分钟只能判三四百段；`auto_ingest` 又只服务
+    enabled 的项目。所以由 cron 守护（scripts/watchdog_clip_judge.py）每 10 分钟调这个接口续一轮。
+    前置：`AD_AUTO_CLIP=1`（drop-in clip.conf），否则直接拒绝。"""
+    if not _adaptive_flag("AD_AUTO_CLIP"):
+        return {"code": 400, "msg": "段级自动判定未开启（需要 AD_AUTO_CLIP=1）"}
+    _maybe_auto_clip_judge(project)
+    return {"code": 200, "msg": f"已触发一轮段级判定：{project}（已在跑 / 无待判段会自动跳过）"}
 @app.post("/api/clips/scan")
 def clips_scan(project: str = Form("default"), clip_size: int = Form(30)):
     """扫描底库，把视频抽出的帧分组成 Clip 并持久化到 clips.json"""
@@ -12046,6 +12991,26 @@ def _prune_frame_cache(keep: int = 40):
             shutil.rmtree(d, ignore_errors=True)
     except Exception:
         pass
+def _resolve_video_path(p: str) -> str:
+    """源视频路径回退解析（2026-10-20 网盘欧洲目录改版）。
+
+    网盘上的欧洲数据从 `Europe/<国家>/<YYYYMMDD>/...` 改成了 `Europe/<国家>/<月>/<YYYYMMDD>/...`
+    （实测 `DE/20260710` → `DE/7/20260710`），而平台里存的是**入库时的旧路径** →
+    段回放全部返回 400「原始视频不可访问」（用户报"融合搜索出来的视频播放没有画面"）。
+    这里：原路径存在就原样返回；否则按日期目录名补一层月份再试；仍找不到返回原路径（由调用方报错）。
+    **纯只读探测，不改任何数据**；以后网盘再改结构，在这里加一条候选即可。"""
+    try:
+        if not p or os.path.exists(p):
+            return p
+        parts = str(p).replace("\\", "/").split("/")
+        for i, seg in enumerate(parts):
+            if len(seg) == 8 and seg.isdigit():
+                cand = "/".join(parts[:i] + [str(int(seg[4:6]))] + parts[i:])
+                if os.path.exists(cand):
+                    return cand
+    except Exception:
+        pass
+    return p
 @app.get("/api/video_window")
 def video_window(
     project: str = Query("default"),
@@ -12071,6 +13036,7 @@ def video_window(
         vpath, fidx = vs.get("video_path"), vs.get("frame_index")
         if not vpath or fidx is None:
             return {"code": 400, "msg": "该帧不是视频抽帧（没有原始视频信息），无法回看原帧"}
+        vpath = _resolve_video_path(vpath)
         if not os.path.exists(vpath):
             return {"code": 400, "msg": "原始视频不可访问: " + str(vpath)}
         # 段范围模式：id_b 与 id_a 同属一个视频时，取两帧之间的完整画面
@@ -12175,6 +13141,7 @@ def video_clip(
         vpath, f1 = vs.get("video_path"), vs.get("frame_index")
         if not vpath or f1 is None:
             return JSONResponse(status_code=400, content={"msg": "该帧不是视频抽帧，无法回原始视频"})
+        vpath = _resolve_video_path(vpath)
         if not os.path.exists(vpath):
             return JSONResponse(status_code=400, content={"msg": "原始视频不可访问: " + str(vpath)})
         f1 = int(f1)
@@ -12382,13 +13349,13 @@ def prune_missing(project: str = Form("default"), confirm: str = Form(None)):
                         _idx = faiss.IndexFlatIP(FEAT_DIM)
                         _idx.add(_vecs)
                         ctx["index"] = _idx
-                        ctx["metadata"] = [ctx["metadata"][i] for i in _keep]
+                        _replace_metadata(ctx, [ctx["metadata"][i] for i in _keep])
                         _ok = True
                         _log(f"[清理] 索引按位置复用向量重建: 保留 {len(_keep)} 项（未重新编码）")
                 except Exception as _e:
                     _log(f"[清理] 向量复用失败，退回重新编码: {_e}")
                 if not _ok:
-                    ctx["metadata"] = []
+                    _replace_metadata(ctx, [])
                     ctx["index"] = (
                         faiss.IndexFlatIP(FEAT_DIM)
                         if (not LITE_MODE and faiss is not None)

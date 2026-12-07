@@ -377,6 +377,7 @@
                     <option value="by_score">按AI匹配度排序</option>
                 </select>
                 <button onclick="exportData(true)">导出已勾选 (DINO-JSON)</button>
+                <button class="secondary" onclick="exportSearchResults()" title="导出当前列表为 SigLIP 粗筛 JSON（按 tag 归到 siglip 目录）">导出粗筛 (SigLIP-JSON)</button>
                 <button class="secondary" onclick="openExtractionModal()">原始数据抽帧</button>
                 <button onclick="exportDeliveryPackage()">交付数据</button><!-- 更多下拉放到最右侧：把不常用的收起，保持顶部单行 -->                <div class="more-menu">
                     <button class="secondary" onclick="toggleMoreMenu(event)">更多 ▾</button>
@@ -384,8 +385,6 @@
                         <button onclick="document.getElementById('folderInput').click()">选择前端文件夹</button>
                         <button id="importPathBtn" onclick="promptImportPath()">从服务器/挂载网盘直导</button>
                         <button id="daPruneBtn" onclick="daPruneMissing()" title="手动删除图片后，清理筛选里残留的黑片记录（只清数据库，不删除任何文件）">清理失效资产</button>
-                        <div style="height:1px; background:rgba(255,255,255,0.12); margin:4px 0;"></div>
-                        <button onclick="exportSearchResults()">导出粗筛 (SigLIP-JSON)</button>
                         <button onclick="openLogModal()">查看日志</button>
                     </div>
                 </div>
@@ -465,6 +464,7 @@
                     模型Benchmark评测 <span id="clProj" style="color:var(--primary); font-size:13px;"></span>
                     <span style="flex:1;"></span>
                     <span id="clProgress" style="font-size:12px; color:var(--text-muted); margin-right:10px;"></span>
+                    <button class="secondary" onclick="clipLabelOpen()" style="padding:4px 12px; font-size:12px;">加载评测队列</button>
                     <button class="secondary" onclick="clipLabelReport()" style="padding:4px 12px; font-size:12px;">📋 对比报告</button>
                     <button class="secondary" onclick="clipLabelShowStats()" style="padding:4px 12px; font-size:12px;">维度 P/R/F1</button>
                     
@@ -570,7 +570,9 @@
                 <div id="daResult" style="margin-top:8px; font-size:12px;"></div>
                 <div style="font-size:13px; font-weight:700; margin:10px 0 4px;">历史导出</div>
                 <div id="daHistory" style="max-height:220px; overflow-y:auto; display:flex; flex-direction:column; gap:6px;"></div>
-            </div><!-- 👇 数据管理明细表（PRD 59）👇 -->            <div class="panel" id="assetTablePanel" style="border:2px solid rgba(100,116,139,0.5);">
+            </div><!-- 👇 数据管理明细表（PRD 59）👇 -->            <!-- 2026-10-24 用户要求：明细表整块隐藏，数据呈现统一交给「数据场景分布 / 场景覆盖看板」。
+                 代码保留（删掉下面的 display:none 即可恢复），避免丢掉已有的维度对照表能力。 -->
+            <div class="panel" id="assetTablePanel" style="display:none; border:2px solid rgba(100,116,139,0.5);">
                 <div class="panel-header">
                     <div class="panel-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="3" y1="15" x2="21" y2="15"></line><line x1="9" y1="3" x2="9" y2="21"></line></svg></div>
                     数据管理明细表 <span id="atProjectTag" style="color:var(--primary); font-size:13px;"></span>
@@ -660,7 +662,7 @@
                 <div class="control-group" style="background: rgba(0,0,0,0.25); padding: 20px; border-radius: var(--radius-md); border: 1px solid rgba(255,255,255,0.06);">
                     <input type="text" id="queryInput" placeholder="输入自然语言场景，如: rainy night highway, overturned truck..." onkeydown="if(event.key==='Enter') searchScenes()" style="border:none;">
                     <span style="font-size: 14px; margin-left: 8px; font-weight:600;">Top K:</span>
-                    <input type="number" id="topKInput" value="500" style="width: 80px;">
+                    <input type="number" id="topKInput" value="500" style="width: 80px;" title="超过 5000 会自动转成『大批量检索』：服务端按每批 5000 条排队跑，跑完给一份完整结果文件">
                     <button onclick="searchScenes()">跨模态文本搜图</button>
                 </div>
                 <div class="control-group" style="padding-top: 10px; align-items: flex-start;">
@@ -918,6 +920,8 @@
         let allFrontendData = [];  
         let currentResults = [];   
         let currentMode = 'browse'; 
+        let bigPage = { file: null, total: 0, page: 1, raw: null };   // raw = 当前页完整条目（滑轨过滤前）
+
         let currentPage = 1;
         let totalPages = 0;
         const pageSize = 30; 
@@ -1232,6 +1236,20 @@
             } catch (e) { console.warn("Stats Error", e); }
             finally { clearTimeout(timer); }
         }
+        // 面板三个数字要定时重问：服务端"原始数据池"是懒刷新 —— 只有再被问到时才起后台
+        // 重算线程（app.py:_db_stats_raw_count，缓存 60 秒、单次扫描 65~380 秒）。所以之前
+        // 只在切项目/手动刷新时问一次，入库期间这个数就一直停在旧值，看着和"已处理"对不上
+        // （2026-10-15 实测 298,874 vs 322,695）。这里常驻轮询把它自动刷回来。
+        // 服务端有 60 秒缓存 + 扫描线程去重（_DB_STATS_INFLIGHT），所以 30 秒问一次不会压垮网盘。
+        let _dbStatsPollBusy = false;
+        setInterval(function () {
+            if (document.hidden || _dbStatsPollBusy) return;
+            if (typeof currentProject === 'undefined' || !currentProject) return;
+            const el = document.getElementById('dashRaw');
+            if (!el || !el.offsetParent) return;   // 面板不可见就不刷
+            _dbStatsPollBusy = true;
+            Promise.resolve(fetchDbStats(true)).finally(function () { _dbStatsPollBusy = false; });
+        }, 30000);
 
 
 
@@ -1815,9 +1833,7 @@
 
             }
 
-            // 把后端已持久化的检测结果回填到这批数据上（重新展示框）
-
-            attachPersistedDetections(allFrontendData, true);
+            // updateFrontendPagination 只会为当前页回填检测框，不遍历整个搜索结果。
 
         }
 
@@ -2075,6 +2091,30 @@
 
             if (resetPage) currentPage = 1;
 
+            if (bigPage.file) {   // 大批量检索：分页在服务端（按文件读），别按内存里的这一页重算总页数
+                // 滑轨（SigLIP 匹配度）在分页模式下原来完全没反应：这里直接 renderGallery()，
+                // 没走 getSortedAndFilteredData()，currentClipThreshold 根本不生效。
+                // 现在先还原当前页的完整条目 bigPage.raw 再按阈值筛，避免把已筛掉的条目永久丢掉。
+                // ⚠️ 只作用于当前页（全量在结果文件里，见 meta 栏提示）。
+                if (bigPage.raw) {
+                    currentResults = (currentClipThreshold > -1)
+                        ? bigPage.raw.filter(function (r) { return (r.score || 0) >= currentClipThreshold; })
+                        : bigPage.raw.slice();
+                }
+                const totalP = Math.ceil(bigPage.total / pageSize) || 1;
+                document.getElementById('pageCurrent').innerText = bigPage.page;
+                document.getElementById('pageTotal').innerText = totalP;
+                document.getElementById('itemTotal').innerText = bigPage.total;
+                document.getElementById('prevPageBtn').disabled = (bigPage.page === 1);
+                document.getElementById('nextPageBtn').disabled = (bigPage.page >= totalP);
+                document.getElementById('paginationBar').style.display = 'flex';
+                document.getElementById('paginationControls').style.display = 'flex';
+                updateFloatingPager();
+                renderGallery();
+                attachPersistedDetections(currentResults, false);
+                return;
+            }
+
             let filtered = getSortedAndFilteredData();
 
             
@@ -2131,13 +2171,57 @@
 
             renderGallery();
 
+            // 翻页后按需补当前 30 条的框，不遍历 allFrontendData。
+
+            attachPersistedDetections(currentResults, false);
+
         }
 
 
 
         function startBrowseAll() { currentMode = 'browse'; currentPage = 1; loadPageData(); }
 
+        // ===== 大批量检索：结果文件分页浏览（2026-10-15）=====
+        // 结果已在交付目录的文件里（外加 .jsonl 边车）→ 翻页**按 offset 读文件**：
+        // 不重跑检索（不占 GPU、不排队），且与交付文件逐条一致。
+        // ⚠️ 分页模式下排序/筛选只作用于「当前页」——几万条不可能整份排进浏览器。
+        function clearBigPage() {
+            if (bigPage.file) { bigPage = { file: null, total: 0, page: 1 }; }
+        }
+        async function bigGoPage(p) {
+            if (!bigPage.file) return;
+            const totalP = Math.ceil(bigPage.total / pageSize) || 1;
+            if (p < 1 || p > totalP) return;
+            bigPage.page = p; currentPage = p;
+            const metaBar = document.getElementById('fusionMetaBar');
+            const tell = function(msg) { if (metaBar) { metaBar.innerHTML = msg; metaBar.style.display = 'block'; } };
+            tell('<b style="color:#0ea5e9;">分页加载中…</b> 第 ' + p + ' / ' + totalP + ' 页');
+            try {
+                const url = `${API_BASE}/api/search_big/page?file=${encodeURIComponent(bigPage.file)}&offset=${(p - 1) * pageSize}&limit=${pageSize}`;
+                const d = await (await fetch(url)).json();
+                if (d.code !== 200) { alert(d.msg || '翻页失败'); return; }
+                const items = d.results || [];
+                items.forEach(function(it) { if (!it.url) it.url = `${API_BASE}/api/image/${encodeURIComponent(currentProject)}/${it.id}`; });
+                bigPage.raw = items;                       // 滑轨过滤前的完整一页（见 updateFrontendPagination）
+                currentResults = items;
+                handleFrontendData(items, 'search');
+                // handleFrontendData 可能按内存里的这一页重算总页数 → 这里显式覆盖回"服务端分页"口径
+                document.getElementById('pageCurrent').innerText = p;
+                document.getElementById('pageTotal').innerText = totalP;
+                document.getElementById('itemTotal').innerText = bigPage.total;
+                document.getElementById('prevPageBtn').disabled = (p === 1);
+                document.getElementById('nextPageBtn').disabled = (p >= totalP);
+                document.getElementById('paginationBar').style.display = 'flex';
+                document.getElementById('paginationControls').style.display = 'flex';
+                updateFloatingPager();
+                tell('<b style="color:#0ea5e9;">大批量检索结果</b> 共 ' + bigPage.total.toLocaleString() + ' 条 · 第 ' + p + ' / ' + totalP + ' 页'
+                    + '<br>结果文件（交付 json 目录，可下载/处理）: <span style="color:#10b981; word-break:break-all;">' + bigPage.file + '</span>'
+                    + '<br><span style="color:#f59e0b;">分页模式下排序/筛选只作用于当前页</span>，全量在结果文件里。');
+            } catch (e) { alert('翻页失败: ' + e.message); }
+        }
         function changePage(delta) {
+
+            if (bigPage.file) { bigGoPage(bigPage.page + delta); return; }
 
             if (currentPage + delta < 1 || currentPage + delta > totalPages) return;
 
@@ -2151,6 +2235,8 @@
 
             const val = parseInt(document.getElementById('jumpPageInput').value);
 
+            if (bigPage.file) { if (val >= 1) bigGoPage(val); else alert('无效页码'); return; }
+
             if (val >= 1 && val <= totalPages) { currentPage = val; currentMode === 'browse' ? loadPageData() : updateFrontendPagination(false); } 
 
             else alert('无效页码');
@@ -2160,6 +2246,8 @@
 
 
         async function loadPageData() {
+
+            clearBigPage();   // 浏览相册：退出分页浏览模式
 
             document.body.style.cursor = 'wait'; 
 
@@ -2255,6 +2343,9 @@
 
             const proj = currentProject;
 
+            // 大批量（> 5000）走分批排队接口；fusion 内部没有 top_k 上限保护，不能把大请求发给它
+            if (Number(topK) > BIG_TOPK) { await vectorOnlySearch(encodeURIComponent(query), topK); return; }
+
             document.body.style.cursor = 'wait';
 
             const metaBar = document.getElementById('fusionMetaBar');
@@ -2319,15 +2410,27 @@
 
 
 
+        const BIG_TOPK = 5000;   // 与服务端单次上限 AD_SEARCH_TOPK_MAX 一致
+
         async function vectorOnlySearch(encQuery, topK) {
 
             const query = decodeURIComponent(encQuery);
 
             const metaBar = document.getElementById('fusionMetaBar');
 
+            clearBigPage();   // 普通检索：退出「大批量分页浏览」模式
+
+            // 文本检索的相似度尺度（~0.1x）与图片检索（~0.6x）不同：每次文本检索把下限归零。
+            // 否则上一次图片检索设的 0.65 会把文本结果全部过滤掉（表现为"滑轨用不了 / 搜出来是空的"）。
+            currentClipThreshold = 0;
+            const _cs = document.getElementById('clipSlider'); if (_cs) _cs.value = 0;
+            const _cv = document.getElementById('clipThresholdVal'); if (_cv) _cv.innerText = '0.00';
+
+            if (Number(topK) > BIG_TOPK) { return bigVectorSearch(query, Number(topK), metaBar); }
+
             try {
 
-                const res = await fetch(`${API_BASE}/api/search?project=${encodeURIComponent(currentProject)}&query=${encodeURIComponent(query)}&top_k=${topK}`);
+                const res = await fetch(`${API_BASE}/api/search?project=${encodeURIComponent(currentProject)}&query=${encodeURIComponent(query)}&top_k=${topK}&min_score=${currentClipThreshold}`);
 
                 const data = await res.json();
 
@@ -2336,6 +2439,72 @@
                 if (metaBar) { metaBar.innerHTML = '<b style="color:#94a3b8;">纯向量检索</b> · 命中 ' + (data.total || 0) + ' 条'; metaBar.style.display = 'block'; }
 
             } catch(e) { alert("检索失败"); }
+
+        }
+
+        // 大批量检索：交给服务端按每批 5000 条排队跑，这里只显示进度；
+        // 完成后把结果文件路径给出来，并把排名靠前的若干条载入列表（几万条全塞进页面必卡死）。
+        async function bigVectorSearch(query, topK, metaBar) {
+
+            const tell = function(msg) { if (metaBar) { metaBar.innerHTML = msg; metaBar.style.display = 'block'; } };
+
+            const HEAD = 500;   // 页面里展示的条数（其余全在结果文件里）
+
+            document.body.style.cursor = 'wait';
+
+            try {
+
+                const fd = new FormData();
+
+                fd.append('project', currentProject);
+
+                fd.append('query', query);
+
+                fd.append('top_k', String(topK));
+
+                fd.append('tag', 'siglip');
+
+                fd.append('min_score', String(currentClipThreshold));   // 服务端按「SigLIP 匹配度」下限筛，结果文件也少写
+
+                const r = await fetch(`${API_BASE}/api/search_big`, { method: 'POST', body: fd });
+
+                const d = await r.json();
+
+                if (d.code !== 200) { alert(d.msg || '大批量检索未能启动'); return; }
+
+                tell('<b style="color:#0ea5e9;">大批量检索</b> ' + d.msg);
+
+                for (let i = 0; i < 7200; i++) {
+
+                    await new Promise(function(res) { setTimeout(res, 2000); });
+
+                    let s = {};
+
+                    try { s = await (await fetch(`${API_BASE}/api/search_big/status`)).json(); } catch(e) { continue; }
+
+                    if (s.running) { tell('<b style="color:#0ea5e9;">大批量检索</b> ' + (s.msg || '处理中…')); continue; }
+
+                    // 结束：进入「结果文件分页浏览」模式 —— 按页读文件，不重跑检索（不占 GPU）
+
+                    const _n = s.n || s.total || s.done || 0;
+
+                    bigPage = { file: s.file || null, total: _n, page: 1 };
+
+                    if (bigPage.file && _n > 0) { await bigGoPage(1); }
+
+                    else { tell('<b style="color:#0ea5e9;">大批量检索</b> ' + (s.msg || '已完成')
+
+                        + (s.file ? '<br>结果文件: <span style="color:#10b981; word-break:break-all;">' + s.file + '</span>' : '')); }
+
+                    return;
+
+                }
+
+                tell('<b style="color:#f59e0b;">大批量检索</b> 轮询超时，请刷新看任务总览/状态文件。');
+
+            } catch(e) { alert('大批量检索请求失败'); }
+
+            finally { document.body.style.cursor = 'default'; }
 
         }
 
@@ -2363,7 +2532,13 @@
 
                 if (!data.results || data.results.length === 0) alert('未找到匹配文件'); 
 
-                else handleFrontendData(data.results, 'filename');
+                else {
+
+                    handleFrontendData(data.results, 'filename');
+
+                    if (data.truncated) alert(`命中 ${data.total} 条，为避免浏览器卡死，当前仅展示前 ${data.limit} 条。请输入更精确的关键字继续缩小范围。`);
+
+                }
 
             } catch (e) { alert("检索失败"); }
 
@@ -2468,7 +2643,9 @@
 
             selectedExternalFiles.forEach(file => formData.append('files', file));
 
-            formData.append('top_k', 999999); 
+            // 不再用伪“全量” top_k：90 万帧项目会在 JSON 解析/map/filter 阶段直接拖死页面。
+
+            formData.append('top_k', 2000);
 
             
 
@@ -3666,7 +3843,7 @@
 
             if (list.length === 0) return alert('列表为空！');
 
-            doExport(list, `AD_CLIP_RawSearch_${list.length}_Items`);
+            doExport(list, `AD_CLIP_RawSearch_${list.length}_Items`, 'siglip');   // 按钮名就是「导出粗筛 (SigLIP-JSON)」
 
         }
 
@@ -3680,13 +3857,13 @@
 
             if (targetItems.length === 0) return alert(`任务池中无${exportChecked?'已勾选':'未勾选'}图片！`);
 
-            doExport(targetItems, `${exportChecked ? 'AD_Selected' : 'AD_Unselected'}_Total_${targetItems.length}`);
+            doExport(targetItems, `${exportChecked ? 'AD_Selected' : 'AD_Unselected'}_Total_${targetItems.length}`, 'dino');   // 按钮名就是「导出已勾选 (DINO-JSON)」
 
         }
 
 
 
-        async function doExport(items, prefix) {
+        async function doExport(items, prefix, tag) {   // tag: 'dino' / 'siglip'；不传则按前缀兜底猜
 
             // 拉取血缘 source 信息(源目录/视频/帧号/时间戳), 注入每条导出记录
             let srcMap = {};
@@ -3731,18 +3908,17 @@
 
             });
 
-            // ⚠️ 改成**服务端落盘**（用户 2026-10-08）：原来这三行是纯浏览器下载 ——
-            //    json 只落到用户 Downloads，网盘 test/json、test/jiaofu 里什么都没有
-            //    （用户报"这里没有导出的"）。现在 POST 给后端：
-            //    json 归档 test/json/<siglip|Dino>/，json + 匹配原图放 test/jiaofu/<...>/，并自动合并。
+            // 导出必须落到服务器交付目录，不能只下载到当前浏览器。
             try {
                 const _fd = new FormData();
                 _fd.append('project', currentProject);
-                _fd.append('tag', String(prefix || '').toLowerCase().indexOf('dino') >= 0 ? 'dino' : 'siglip');
+                const _tag = tag || (String(prefix || '').toLowerCase().indexOf('dino') >= 0 ? 'dino' : 'siglip');
+
+                _fd.append('tag', _tag);
                 _fd.append('items', JSON.stringify(payload));
                 const _r = await fetch(`${API_BASE}/api/export_selected`, { method: 'POST', body: _fd });
                 const _jd = await _r.json();
-                alert(_jd.msg || '已提交导出（落盘到网盘交付目录）');
+                alert((_jd.msg || '已提交导出（落盘到网盘交付目录）') + '\n归档子目录：' + (_tag === 'dino' ? 'Dino' : 'siglip'));
             } catch (e) { alert('导出失败: ' + e.message); }
 
         }
@@ -4384,7 +4560,7 @@ function autoLoadActiveModule() {
   if (!mod) return;
   const has = function (id) { return !!mod.querySelector('#' + id); };
   if (has('auditQueue')) { try { auditRefresh(); } catch (e) {} }
-  if (has('clDims')) { try { clipLabelOpen(); } catch (e) {} }          // 模型Benchmark评测
+  // Benchmark 与数据审核在同一模块，但它有独立的重队列；由面板按钮显式加载。
   if (has('fusionSearchPanel')) { try { fsLoadOntology(); } catch (e) {} }
   if (has('dataAssetPanel')) { try { daRefresh(); } catch (e) {} }
   if (mod.id === 'mod-analytics') {
@@ -4405,10 +4581,7 @@ window.addEventListener('load', function () { setTimeout(autoLoadActiveModule, 3
                 if (window.updateFloatingPager) window.updateFloatingPager();
                 // 切到数据挖掘时若旧代码依赖可见刷新
                 if (btn.dataset.mod === 'mod-dig' && window.refreshDataOnModuleShow) window.refreshDataOnModuleShow();
-                // 切到 AI 审核时自动加载帧级队列 + Clip 汇总
-                if (btn.dataset.mod === 'mod-audit' && window.auditRefresh) window.auditRefresh();
-                // 切到数据分析与管理时自动加载视频级标签汇总
-                if (btn.dataset.mod === 'mod-analytics' && window.demandRefreshOverview) window.demandRefreshOverview();
+                // 模块数据已由 autoLoadActiveModule 统一加载，不要在这里重复触发。
             });
         });
     }
@@ -4419,24 +4592,237 @@ function switchModule(name) {
 }
 function buildDemandPanel() {
     return `
-    <div class="panel" id="demandPanel" style="border:2px solid rgba(245,158,11,0.5);">
-        <div class="panel-header" style="color:#f59e0b;">
-            <div class="panel-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"></path><path d="M18 17V9M13 17V5M8 17v-3"></path></svg></div>
-            数据场景分布 <span style="color:var(--primary); font-size:13px;" id="demandProjectTag"></span>
+    <div class="panel cov-panel" id="demandPanel">
+        <style>
+          .cov-panel{position:relative;overflow:hidden;border:1px solid rgba(245,158,11,.32);border-radius:16px;
+            background:radial-gradient(1100px 380px at 8% -12%,rgba(245,158,11,.12),transparent 60%),
+                       radial-gradient(900px 380px at 100% -10%,rgba(56,189,248,.12),transparent 58%),
+                       rgba(8,12,20,.55);box-shadow:0 12px 44px rgba(0,0,0,.38)}
+          .cov-hd{display:flex;align-items:center;gap:10px;padding:16px 18px 4px;flex-wrap:wrap}
+          .cov-title{font-size:19px;font-weight:800;letter-spacing:.4px;
+            background:linear-gradient(90deg,#fbbf24,#f59e0b 45%,#fde68a);-webkit-background-clip:text;background-clip:text;color:transparent}
+          .cov-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;padding:6px 18px 0}
+          .cov-kpi{background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);border-radius:12px;
+            padding:9px 13px;position:relative;overflow:hidden}
+          .cov-kpi:after{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent)}
+          .cov-kpi-t{font-size:11px;color:var(--text-muted);letter-spacing:.3px}
+          .cov-kpi-v{font-size:22px;font-weight:900;line-height:1.2;margin-top:1px;font-variant-numeric:tabular-nums}
+          .cov-kpi-s{font-size:10px;color:var(--text-muted);margin-top:1px}
+          .cov-gauge{display:flex;flex-direction:column;align-items:center;justify-content:center;
+            background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);border-radius:14px;padding:8px}
+          .cov-gauge svg{width:118px;height:118px}
+          .cov-gauge-l{font-size:12px;color:var(--text-muted);margin-top:-2px}
+          .cov-row2{display:grid;grid-template-columns:minmax(270px,1fr) minmax(280px,1.35fr);gap:12px;padding:12px 18px 0}
+          .cov-card{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:14px 16px}
+          .cov-card-t{font-size:13px;font-weight:700;margin-bottom:10px;display:flex;align-items:baseline;gap:8px}
+          .cov-sub{font-size:11px;font-weight:400;color:var(--text-muted)}
+          .cov-legend{display:flex;flex-direction:column;gap:7px;font-size:12px;margin-top:4px}
+          .cov-legend i{width:9px;height:9px;border-radius:3px;display:inline-block;margin-right:6px}
+          .cov-bar{margin-top:8px}
+          .cov-bar-h{display:flex;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:3px}
+          .cov-bar-h span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .cov-bar-h span:last-child{color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+          .cov-bar-t{height:7px;border-radius:99px;background:rgba(255,255,255,.07);overflow:hidden}
+          .cov-bar-f{height:100%;border-radius:99px;transition:width .7s cubic-bezier(.2,.8,.2,1)}
+          .cov-dims{display:grid;grid-template-columns:repeat(auto-fit,minmax(390px,1fr));gap:16px}
+          .cov-dim{background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,.018));
+            border:1px solid rgba(255,255,255,.09);border-radius:16px;padding:16px 18px}
+          .cov-dim-h{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px}
+          .cov-dim-h b{font-size:16px}
+          .cov-dim-h em{font-style:normal;font-size:11px;color:var(--text-muted)}
+          /* 饼图扇区：入场动画（stroke-dasharray 由 JS 从 0 拉到目标长度）+ 悬停加粗 */
+          .cov-dim circle[data-len]{transition:stroke-dasharray .95s cubic-bezier(.2,.8,.2,1), stroke-width .15s ease, opacity .15s ease;cursor:pointer}
+          .cov-dim circle[data-len]:hover{stroke-width:19}
+          .cov-tip{position:fixed;z-index:99999;display:none;pointer-events:none;background:rgba(8,12,20,.96);
+            border:1px solid rgba(255,255,255,.18);border-radius:9px;padding:6px 10px;font-size:12px;color:#e5e7eb;
+            box-shadow:0 10px 28px rgba(0,0,0,.55);white-space:nowrap}
+          .cov-imgline{margin-top:8px;padding-top:7px;border-top:1px dashed rgba(255,255,255,.1);font-size:11px;color:var(--text-muted)}
+          @media(max-width:900px){.cov-row2{grid-template-columns:1fr}}
+        </style>
+        <div class="cov-hd">
+            <div class="panel-icon" style="color:#f59e0b;"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"></path><path d="M18 17V9M13 17V5M8 17v-3"></path></svg></div>
+            <div class="cov-title">数据场景分布 · 场景覆盖看板</div>
+            <span style="color:var(--primary);font-size:13px;" id="demandProjectTag"></span>
             <span style="flex:1;"></span>
-            
+            <span style="font-size:11px;color:var(--text-muted);">Clip 30 帧为一段、每段记 1 次 · Image 每帧记 1 次</span>
         </div>
-        <div class="widget-grid" id="demandKpi">
-            <div class="widget"><div class="widget-title">加载中</div><div class="widget-value">-</div></div>
+        <div class="cov-kpis" id="demandKpi">
+            <div class="cov-kpi" style="--accent:#38bdf8"><div class="cov-kpi-t">加载中</div><div class="cov-kpi-v">-</div></div>
         </div>
-        <div style="font-size:13px; font-weight:700; margin:14px 0 8px;">场景覆盖看板
-            <span style="color:var(--text-muted); font-weight:400; font-size:12px;">
-                （<span style="color:#a78bfa;">Clip</span> 30 帧为一段、每段记 1 次 · <span style="color:var(--primary);">Image</span> 每帧记 1 次）
-            </span></div>
-        <div id="demandCoverage" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:12px;">
-            <div style="font-size:12px; color:var(--text-muted);">加载中…</div>
+        <div style="padding:14px 18px 18px;">
+          <div class="cov-card">
+            <div class="cov-card-t">9 维分布</div>
+            <div id="covPies" class="cov-dims"><div style="font-size:12px;color:var(--text-muted);">加载中…</div></div>
+          </div>
         </div>
     </div>`;
+}
+/* ---------- 场景覆盖看板：纯内联 SVG 组件（不依赖任何外部图表库，内网可用） ---------- */
+function covNum(n) { return (n == null || isNaN(n)) ? '-' : Number(n).toLocaleString(); }
+function covKpi(t, v, s, col) {
+    col = col || '#38bdf8';
+    return '<div class="cov-kpi" style="--accent:' + col + '">' +
+        '<div class="cov-kpi-t">' + t + '</div>' +
+        '<div class="cov-kpi-v" style="color:' + col + '">' + v + '</div>' +
+        (s ? '<div class="cov-kpi-s">' + s + '</div>' : '') + '</div>';
+}
+function covGaugeSvg(pct, sub, col, gid, label) {
+    var p = Math.max(0, Math.min(100, Number(pct) || 0));
+    var R = 44, C = 2 * Math.PI * R, dash = C * p / 100;
+    return '<div class="cov-gauge">' +
+        '<svg viewBox="0 0 120 120">' +
+        '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="1" y2="1">' +
+        '<stop offset="0%" stop-color="' + col + '" stop-opacity="0.95"/>' +
+        '<stop offset="100%" stop-color="' + col + '" stop-opacity="0.4"/></linearGradient></defs>' +
+        '<circle cx="60" cy="60" r="' + R + '" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="10"/>' +
+        '<circle cx="60" cy="60" r="' + R + '" fill="none" stroke="url(#' + gid + ')" stroke-width="10" stroke-linecap="round"' +
+        ' stroke-dasharray="' + dash.toFixed(1) + ' ' + (C - dash).toFixed(1) + '" transform="rotate(-90 60 60)"/>' +
+        '<text x="60" y="60" text-anchor="middle" fill="' + col + '" font-size="21" font-weight="900">' + p.toFixed(1) + '%</text>' +
+        '<text x="60" y="77" text-anchor="middle" fill="rgba(255,255,255,.45)" font-size="9">' + (sub || '') + '</text>' +
+        '</svg><div class="cov-gauge-l">' + label + '</div></div>';
+}
+function covDonutSvg(parts) {
+    var R = 52, C = 2 * Math.PI * R, off = 0, seg = '';
+    var sum = parts.reduce(function (s, p) { return s + (p.v || 0); }, 0) || 1;
+    parts.forEach(function (p) {
+        var v = p.v || 0;
+        if (v <= 0) return;
+        var len = Math.max(0.5, C * v / sum - 2.5);
+        seg += '<circle cx="70" cy="70" r="' + R + '" fill="none" stroke="' + p.c + '" stroke-width="15"' +
+            ' stroke-dasharray="' + len.toFixed(1) + ' ' + (C - len).toFixed(1) + '"' +
+            ' stroke-dashoffset="' + (-off).toFixed(1) + '" transform="rotate(-90 70 70)"/>';
+        off += C * v / sum;
+    });
+    var legend = parts.map(function (p) {
+        var v = p.v || 0;
+        return '<div style="display:flex;align-items:center;gap:6px"><i style="background:' + p.c + '"></i>' +
+            '<span style="flex:1;color:var(--text-muted)">' + p.n + '</span>' +
+            '<b style="font-variant-numeric:tabular-nums">' + covNum(v) + '</b>' +
+            '<span style="color:var(--text-muted);width:52px;text-align:right">' + (v / sum * 100).toFixed(1) + '%</span></div>';
+    }).join('');
+    return '<div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap">' +
+        '<svg viewBox="0 0 140 140" width="132" height="132" style="flex:none">' +
+        '<circle cx="70" cy="70" r="' + R + '" fill="none" stroke="rgba(255,255,255,.07)" stroke-width="15"/>' + seg +
+        '<text x="70" y="66" text-anchor="middle" fill="#e5e7eb" font-size="21" font-weight="900">' + covNum(sum) + '</text>' +
+        '<text x="70" y="84" text-anchor="middle" fill="rgba(255,255,255,.45)" font-size="10">Clip 段</text>' +
+        '</svg><div class="cov-legend" style="flex:1;min-width:150px">' + legend + '</div></div>';
+}
+function covBarsHtml(map, col, limit) {
+    var arr = Object.entries(map || {}).filter(function (kv) { return (kv[1] || 0) > 0; })
+        .sort(function (a, b) { return b[1] - a[1]; });
+    if (!arr.length) return '<div style="font-size:12px;color:var(--text-muted)">暂无</div>';
+    var max = arr[0][1] || 1;
+    var tot = arr.reduce(function (s, kv) { return s + kv[1]; }, 0) || 1;
+    return arr.slice(0, limit || 6).map(function (kv) {
+        var w = Math.max(2, kv[1] / max * 100);
+        return '<div class="cov-bar"><div class="cov-bar-h"><span>' + kv[0] + '</span>' +
+            '<span>' + covNum(kv[1]) + ' · ' + (kv[1] / tot * 100).toFixed(0) + '%</span></div>' +
+            '<div class="cov-bar-t"><div class="cov-bar-f" style="width:' + w.toFixed(1) + '%;background:linear-gradient(90deg,' +
+            col + ',' + col + '88)"></div></div></div>';
+    }).join('');
+}
+function covDimMap(dim, cs, st) {
+    var alias = { road: ['road_type'], road_surface: ['surface'], scene: ['area', 'traffic_state', 'lighting'] }[dim] || [];
+    var merged = Object.assign({}, (cs && cs[dim]) || {});
+    alias.forEach(function (a) {
+        Object.entries((cs && cs[a]) || {}).forEach(function (kv) { merged[kv[0]] = (merged[kv[0]] || 0) + kv[1]; });
+    });
+    if (dim === 'objects') Object.entries((st && st.objects) || {}).forEach(function (kv) { merged[kv[0]] = (merged[kv[0]] || 0) + kv[1]; });
+    if (dim === 'events') Object.entries((st && st.events) || {}).forEach(function (kv) { merged[kv[0]] = (merged[kv[0]] || 0) + kv[1]; });
+    return merged;
+}
+var _COV_UNKNOWN = { 'unknown': 1, '未知': 1, '无': 1, 'none': 1, 'n/a': 1, '': 1 };
+function covFillPct(map, total) {
+    if (!total) return 0;
+    var n = 0;
+    Object.entries(map || {}).forEach(function (kv) {
+        if (!_COV_UNKNOWN[String(kv[0]).trim().toLowerCase()]) n += (kv[1] || 0);
+    });
+    return Math.min(100, n / total * 100);
+}
+function covEsc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+function covTipEl() {
+    var t = document.getElementById('covTip');
+    if (!t) { t = document.createElement('div'); t.id = 'covTip'; t.className = 'cov-tip'; document.body.appendChild(t); }
+    return t;
+}
+function covTipShow(e, el) {
+    var t = covTipEl();
+    t.textContent = el.getAttribute('data-tip') || '';
+    t.style.display = 'block';
+    covTipMove(e);
+}
+function covTipMove(e) {
+    var t = document.getElementById('covTip');
+    if (!t || t.style.display === 'none') return;
+    var x = e.clientX + 14, y = e.clientY - 12;
+    if (x + t.offsetWidth > window.innerWidth - 8) x = e.clientX - t.offsetWidth - 14;
+    t.style.left = x + 'px';
+    t.style.top = y + 'px';
+}
+function covTipHide() {
+    var t = document.getElementById('covTip');
+    if (t) t.style.display = 'none';
+}
+/** 饼图入场动画（扇形扫开）。
+ *  兜底优先：先把【目标长度】写进 attribute —— 这样即使 JS 出错/浏览器不支持过渡，饼图也一定画出来；
+ *  再把 style 拉回 0、强制回流、下一帧设回目标值，靠 CSS transition 补间成"扇形扫开"。 */
+function covAnimatePies(root) {
+    var host = root || document.body;
+    var els = host.querySelectorAll('circle[data-len]');
+    Array.prototype.forEach.call(els, function (c) {
+        var len = parseFloat(c.getAttribute('data-len')), C = parseFloat(c.getAttribute('data-c'));
+        if (!isFinite(len) || !isFinite(C)) return;
+        c.setAttribute('stroke-dasharray', len.toFixed(1) + ' ' + (C - len).toFixed(1));   // 兜底
+        c.style.strokeDasharray = '0 ' + C.toFixed(1);
+    });
+    void host.offsetWidth;                        // 强制回流，让"0"这一帧生效
+    requestAnimationFrame(function () {
+        Array.prototype.forEach.call(els, function (c) {
+            var len = parseFloat(c.getAttribute('data-len')), C = parseFloat(c.getAttribute('data-c'));
+            if (isFinite(len) && isFinite(C)) c.style.strokeDasharray = len.toFixed(1) + ' ' + (C - len).toFixed(1);
+        });
+    });
+}
+function covPieCard(title, map, colors, topN) {
+    var arr = Object.entries(map || {}).filter(function (kv) { return (kv[1] || 0) > 0; })
+        .sort(function (a, b) { return b[1] - a[1]; });
+    if (!arr.length) {
+        return '<div class="cov-dim"><div class="cov-dim-h"><b>' + title + '</b></div>' +
+            '<div style="font-size:12px;color:var(--text-muted)">暂无</div></div>';
+    }
+    var n0 = topN || 6;
+    var top = arr.slice(0, n0);
+    var rest = arr.slice(n0).reduce(function (s, kv) { return s + kv[1]; }, 0);
+    var parts = top.map(function (kv, i) { return { n: kv[0], v: kv[1], c: colors[i % colors.length] }; });
+    if (rest > 0) parts.push({ n: '其他 ' + (arr.length - top.length) + ' 类', v: rest, c: '#475569' });
+    var sum = parts.reduce(function (s, p) { return s + p.v; }, 0) || 1;
+    var R = 64, C = 2 * Math.PI * R, off = 0, seg = '';
+    parts.forEach(function (p) {
+        var len = Math.max(0.5, C * p.v / sum - 1.5);
+        seg += '<circle cx="80" cy="80" r="' + R + '" fill="none" stroke="' + p.c + '" stroke-width="17"' +
+            ' stroke-dasharray="0 ' + C.toFixed(1) + '" stroke-dashoffset="' + (-off).toFixed(1) + '"' +
+            ' transform="rotate(-90 80 80)" data-len="' + len.toFixed(1) + '" data-c="' + C.toFixed(1) + '"' +
+            ' data-tip="' + covEsc(p.n) + ' · ' + covNum(p.v) + ' 段 · ' + (p.v / sum * 100).toFixed(1) + '%"' +
+            ' onmouseenter="covTipShow(event,this)" onmousemove="covTipMove(event)" onmouseleave="covTipHide()"/>';
+        off += C * p.v / sum;
+    });
+    var legend = parts.map(function (p) {
+        return '<div style="display:flex;align-items:center;gap:7px;font-size:13px;margin-top:6px">' +
+            '<i style="width:10px;height:10px;border-radius:3px;background:' + p.c + ';flex:none"></i>' +
+            '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + covEsc(p.n) + '">' + p.n + '</span>' +
+            '<b style="font-variant-numeric:tabular-nums">' + (p.v / sum * 100).toFixed(1) + '%</b></div>';
+    }).join('');
+    return '<div class="cov-dim">' +
+        '<div class="cov-dim-h"><b>' + title + '</b><em>' + arr.length + ' 种</em></div>' +
+        '<div style="display:flex;gap:18px;align-items:center;flex-wrap:wrap">' +
+        '<svg viewBox="0 0 160 160" width="196" height="196" style="flex:none">' +
+        '<circle cx="80" cy="80" r="' + R + '" fill="none" stroke="rgba(255,255,255,.06)" stroke-width="17"/>' + seg +
+        '<text x="80" y="77" text-anchor="middle" fill="#e5e7eb" font-size="21" font-weight="800">' + covNum(sum) + '</text>' +
+        '<text x="80" y="95" text-anchor="middle" fill="rgba(255,255,255,.4)" font-size="10">段</text>' +
+        '</svg><div style="flex:1;min-width:140px">' + legend + '</div></div></div>';
 }
 async function demandRefreshOverview() {
     const proj = currentProject || 'default';
@@ -4462,56 +4848,39 @@ async function demandRefreshOverview() {
     let st = {};
     try { st = (await auditFetch('/api/clips/stats?project=' + encodeURIComponent(proj))) || {}; } catch (e) {}
     const dec = (st.decisions) || {};
-
-    // ③ KPI 看板
-    const kpi = document.getElementById('demandKpi');
-    if (kpi) {
-        const w = function(t, v, c) {
-            return '<div class="widget"><div class="widget-title" ' + (c ? 'style="color:' + c + ';"' : '') + '>' + t +
-                   '</div><div class="widget-value" ' + (c ? 'style="color:' + c + ';"' : '') + '>' + v + '</div></div>';
-        };
-        kpi.innerHTML =
-            w('资产总量(帧)', ov.total_assets != null ? ov.total_assets : '-') +
-            w('帧已通过', ov.approved_count != null ? ov.approved_count : '-', 'var(--success)') +
-            // Clip 的决策也并入（与审核面板同口径）：模型通过 = 帧AI通过 + Clip AUTO_PASS；
-            // 已人工通过 = 帧人工通过 + Clip APPROVED。只算帧侧会显示成 0，看着像没有通过的段。
-            w('模型通过', (ov.approved_auto_count != null ? ov.approved_auto_count : (ov.approved_count || 0)) + (dec.AUTO_PASS || 0), 'var(--success)') +
-            w('已人工通过', (ov.approved_human_count || 0) + (dec.APPROVED || 0), 'var(--primary)') +
-            w('待审核', ov.pending_count != null ? ov.pending_count : (ov.review_count != null ? ov.review_count : '-'), 'var(--warning)') +
-            w('Clip 总数', st.total != null ? st.total : '-') +
-            w('Clip 已判定', st.total != null ? (st.total - (dec.undecided || 0)) : '-', 'var(--primary)') +
-            w('Clip 待审核', dec.REVIEW || 0, 'var(--warning)') +
-            w('视频源', st.video_count != null ? st.video_count : '-');
-    }
-
-    // ④ 场景覆盖看板：每个维度一张卡，列出覆盖到的标签及判出片段数
-    const covBox = document.getElementById('demandCoverage');
     const fd = (ov.distributions) || {};
     const cs = (st.scene) || {};
-    if (covBox) {
-        // 与「人机打标评测」的 9 维保持一致（之前漏了 traffic_sign → 交通标识这一维在覆盖看板里不显示）
-        const dims = ['time', 'weather', 'road', 'road_surface', 'scene', 'risk', 'traffic_sign', 'objects', 'events'];
-        const cards = dims.map(function(dim) {
-            const f = fd[dim] || {};
-            const alias = { road: ['road_type'], road_surface: ['surface'], scene: ['area', 'traffic_state', 'lighting'] }[dim] || [];
-            const merged = Object.assign({}, cs[dim] || {});
-            alias.forEach(function(a) { Object.entries(cs[a] || {}).forEach(function(kv) { merged[kv[0]] = (merged[kv[0]] || 0) + kv[1]; }); });
-            if (dim === 'objects') Object.entries(st.objects || {}).forEach(function(kv) { merged[kv[0]] = (merged[kv[0]] || 0) + kv[1]; });
-            if (dim === 'events') Object.entries(st.events || {}).forEach(function(kv) { merged[kv[0]] = (merged[kv[0]] || 0) + kv[1]; });
-            if (!Object.keys(f).length && !Object.keys(merged).length) return '';
-            const kinds = Object.keys(merged).length;
-            return '<div style="background:rgba(0,0,0,0.3); border:1px solid var(--border); border-radius:var(--radius-sm); padding:10px 12px;">' +
-                '<div style="display:flex; justify-content:space-between; align-items:baseline;">' +
-                    '<b style="font-size:13px;">' + (DIM[dim] || dim) + '</b>' +
-                    '<span style="font-size:11px; color:var(--text-muted);">覆盖 ' + kinds + ' 种</span>' +
-                '</div>' +
-                '<div style="margin-top:6px;"><span style="font-size:11px; color:#a78bfa; margin-right:4px;">Clip</span>' +
-                    (fmt(merged, 'ai') || '<span style="font-size:12px; color:var(--text-muted);">暂无</span>') + '</div>' +
-                (Object.keys(f).length ? '<div style="margin-top:5px; padding-top:5px; border-top:1px dashed rgba(255,255,255,0.1);">' +
-                    '<span style="font-size:11px; color:var(--primary); margin-right:4px;">Image</span>' + fmt(f) + '</div>' : '') +
-            '</div>';
+
+    // ③ KPI 卡片 + 两个环形仪表
+    const kpi = document.getElementById('demandKpi');
+    const _tot = Number(st.total || 0);
+    const _undec = Number(dec.undecided || 0);
+    const _autoP = Number(dec.AUTO_PASS || 0), _appr = Number(dec.APPROVED || 0), _rev = Number(dec.REVIEW || 0);
+    if (kpi) {
+        const _sceneMap = covDimMap('scene', cs, st);
+        const _sceneCov = covFillPct(_sceneMap, _tot);
+        const _sceneN = Object.entries(_sceneMap).reduce(function (s, kv) {
+            return s + (_COV_UNKNOWN[String(kv[0]).trim().toLowerCase()] ? 0 : (kv[1] || 0));
+        }, 0);
+        kpi.innerHTML =
+            covKpi('资产总量（帧）', covNum(ov.total_assets), '视频抽帧 + 直导图片', '#38bdf8') +
+            covKpi('Clip 段数', covNum(_tot), '视频源 ' + covNum(st.video_count || 0) + ' 个', '#a78bfa') +
+            covKpi('已通过段数', covNum(_autoP + _appr), '模型 ' + covNum(_autoP) + ' · 人工 ' + covNum(_appr), '#22c55e');
+    }
+    // ③-2 / ③-3 已按用户要求移除（2026-10-24："决策构成 / 9 维填充率 这两个没用，饼图要体现 9 维分布"）
+    //          —— 9 维分布改到下面的 ④ 用饼图呈现。
+
+    // ④ 9 维分布：每个维度一张饼图（Top6 + 其他），这是看板的主体
+    const pieBox = document.getElementById('covPies');
+    if (pieBox) {
+        const PCOL = ['#38bdf8', '#f59e0b', '#a78bfa', '#34d399', '#fb7185', '#facc15', '#818cf8', '#22d3ee'];
+        const PDIMS = [['time', '时间'], ['weather', '天气'], ['road', '道路'], ['road_surface', '路面'],
+                       ['scene', '场景'], ['risk', '风险'], ['traffic_sign', '交通标识'], ['objects', '目标'], ['events', '事件']];
+        const html = PDIMS.map(function (d) {
+            return covPieCard(d[1], covDimMap(d[0], cs, st), PCOL, 6);
         }).join('');
-        covBox.innerHTML = cards || '<div style="font-size:12px; color:var(--text-muted);">暂无标签数据（先跑一次 AI 场景分析）</div>';
+        pieBox.innerHTML = html || '<div style="font-size:12px;color:var(--text-muted)">暂无标签数据（先跑一次 AI 场景分析）</div>';
+        covAnimatePies(pieBox);   // 扇区从 0 长到目标长度（CSS transition）
     }
 
     // ⑤ 明细（已挪到「数据管理明细表」面板）：维度对照表 + 视频明细
@@ -5689,11 +6058,22 @@ function stageDrawBoxes(pfx) {
     const layer = document.getElementById(pfx + 'StageBoxes');
     if (!st || !img || !layer) return;
     const fid = (st.fids || [])[st.idx || 0];
+    if (fid == null || fid === '') return;
+    const key = String(fid);
     // 该帧还没拉过检测记录 → 按帧拉取，完成后重画本帧（不再全量拉取）
-    if (cachedDetections[String(fid)] === undefined) {
-        ensureDetectionsFor([fid]).then(function () { stageDrawBoxes(pfx); }).catch(function () {});
+    if (cachedDetections[key] === undefined) {
+        ensureDetectionsFor([fid]).catch(function () {});
+        // 不能在“请求已在途”时用 resolved Promise 立即递归：会形成无限微任务，
+        // 把网络回调永远饿死，表现为点 Clip 后整页卡死。改成有上限的定时轮询。
+        st.boxRetry = st.boxRetry || {};
+        const n = (st.boxRetry[key] || 0) + 1;
+        st.boxRetry[key] = n;
+        if (n <= 50) setTimeout(function () {
+            if ((st.fids || [])[st.idx || 0] === fid) stageDrawBoxes(pfx);
+        }, 100);
         return;
     }
+    if (st.boxRetry) delete st.boxRetry[key];
     drawDetBoxesInto(fid, img, layer, function () { _syncBoxLayerRect(img, layer); });
 }
 // 框开关：一处切换，三个播放器（全屏 / 审核 stage / 评测 stage）同步生效
@@ -5713,7 +6093,8 @@ function fsPlayToggleBoxes(on) {
     });
 }
 // 框开关（用户 2026-09-30：框太多会挡住物体影响判断，要与数据审核一致支持隐藏）
-let _fsBoxesOn = true;
+// 播放优先：检测框默认关闭，用户需要时再勾选。检测数据慢/异常不应阻断基本播放。
+let _fsBoxesOn = false;
 async function fsPlayShowBoxes(fid) {
     if (!_fsBoxesOn) { fsPlayDrawBoxes(fid); return; }   // 关闭状态：清层即可，不提示不拉取
     const layer = document.getElementById('fsPlayerBoxes');
@@ -6275,11 +6656,15 @@ function atGo(delta) { atRefresh(atPage + delta); }
 /* ============ AI 场景审核中心（PRD 19-23） ============ */
 let auditQueueData = [];
 let auditCurrentItem = null;
+let _auditPage = 1;
+let _auditTotalPages = 1;
+const _AUDIT_PAGE_SIZE = 10;
 // 审核队列的分类筛选：待审核 / 模型通过(AUTO_PASS) / 已人工审核(APPROVED) / 已驳回(FILTERED)
 let _auditFilter = 'REVIEW';
 function auditFilterBy(el) {
   const f = (el && el.dataset && el.dataset.f) || 'REVIEW';
   _auditFilter = f;
+  _auditPage = 1;
   document.querySelectorAll('#auditStats .audit-tile').forEach(function (t) {
     t.classList.toggle('active', t.dataset.f === f);
   });
@@ -6301,11 +6686,11 @@ async function auditRefresh() {
         const _q = encodeURIComponent(proj);
         const _f = _auditFilter || 'REVIEW';
         const [data, cd, ov, st] = await Promise.all([
-            auditFetch('/api/review/queue?project=' + _q + '&page=1&size=100').catch(() => null),
+            auditFetch('/api/review/queue?project=' + _q + '&page=' + _auditPage + '&size=' + _AUDIT_PAGE_SIZE).catch(() => null),
             // 待审段走**服务端筛选** + mini 轻量投影：过去是把全部段拉回浏览器再自己 filter，
             // 南美 2.8 万段 = 十几个请求 / 2.7MB，而真正待审的只有几十条。
             // 当前筛选类别（服务端筛）：待审核=REVIEW，其余=模型通过/已人工/已驳回
-            auditFetch('/api/clips/list?project=' + _q + '&decision=' + _f + '&mini=1&size=200&page=1').catch(() => null),
+            auditFetch('/api/clips/list?project=' + _q + '&decision=' + _f + '&mini=1&size=' + _AUDIT_PAGE_SIZE + '&page=' + _auditPage).catch(() => null),
             auditFetch('/api/analytics/overview?project=' + _q + '&light=1').catch(() => null),   // light：只取计数，跳过用不到的分布统计
             // 各决策计数由后端算好（clips/stats，14ms），不再为统计把全部段遍历一遍
             auditFetch('/api/clips/stats?project=' + _q).catch(() => null),
@@ -6317,18 +6702,11 @@ async function auditRefresh() {
         // Clip 与帧进同一队列：待人工审核(REVIEW)的 Clip 接在帧之后
         let pendingClips = ((cd && cd.items) || []).map(clipMiniToItem);
         let clipDec = (st && st.decisions) || null;
-        // 待审段超过一页才补取（正常只有几十条，一页就够）
-        // ⚠️ 必须设上限：东南亚待审 6,942 段，原来会一直补到 10 页 = 2,000 张卡片 + 2,000 张图
-        //    → 浏览器直接卡死（2026-10-08 实测 renderAuditQueue 后 DOM 2000 行 / 2000 图）。
-        //    审核面板一次看几百条足够，剩下的靠筛选/分页。
-        const _AUDIT_MAX = 400;
-        for (let page = 2; pendingClips.length < Math.min(((cd && cd.total) || 0), _AUDIT_MAX) && page <= 10; page++) {
-            const more = await auditFetch('/api/clips/list?project=' + _q
-                + '&decision=' + _f + '&mini=1&size=200&page=' + page).catch(() => null);
-            const its = (more && more.items) || [];
-            if (!its.length) break;
-            pendingClips = pendingClips.concat(its.map(clipMiniToItem));
-        }
+        // 真分页：每页最多 10 帧 + 10 Clip，给 Clip 播放器/检测框留出足够的渲染余量。
+        const framePages = (data && data.total_pages) || Math.max(1, Math.ceil(((data && data.total) || 0) / _AUDIT_PAGE_SIZE));
+        const clipPages = (cd && cd.total_pages) || Math.max(1, Math.ceil(((cd && cd.total) || 0) / _AUDIT_PAGE_SIZE));
+        _auditTotalPages = Math.max(framePages, clipPages, 1);
+        if (_auditPage > _auditTotalPages) _auditPage = _auditTotalPages;
         auditQueueData = frameItems.concat(pendingClips);
         const cnt = { AUTO_PASS: (clipDec && clipDec.AUTO_PASS) || 0,
                       APPROVED: (clipDec && clipDec.APPROVED) || 0,
@@ -6339,13 +6717,19 @@ async function auditRefresh() {
         //   AI自动通过 = 纯 AI 通过的帧(approved_auto_count) + AI 通过的 Clip
         //   已人工通过 = 人工审过的帧(approved_human_count) + 人工通过的 Clip
         const framePending = (data && data.total) || 0;
-        putNum('auditStatReview', framePending + pendingClips.length);
+        putNum('auditStatReview', framePending + ((cd && cd.total) || 0));
         putNum('auditStatPass', ((ov && (ov.approved_auto_count != null ? ov.approved_auto_count : ov.approved_count)) || 0) + cnt.AUTO_PASS);
         putNum('auditStatApproved', ((ov && ov.approved_human_count) || 0) + cnt.APPROVED);
         putNum('auditStatFilter', ((ov && ov.filtered_count) || 0) + cnt.FILTERED);
         renderAuditQueue();
         if (auditQueueData.length > 0) {
-            auditSelect(0);
+            // 切入模块时不自动打开首条：详情会继续拉 Clip 全量字段、播放器帧和检测框，
+            // 在大项目刚进页时与队列图片竞争主线程/网络，看起来就是整页卡死。
+            auditCurrentItem = null;
+            const d = document.getElementById('auditDetailBody');
+            const e = document.getElementById('auditDetailEmpty');
+            if (d) d.style.display = 'none';
+            if (e) { e.style.display = 'block'; e.textContent = '请点击左侧一条数据查看详情'; }
         } else {
             auditQueueData = [];
             auditCurrentItem = null;
@@ -6388,6 +6772,19 @@ function renderAuditQueue() {
 
     });
 
+    q.insertAdjacentHTML('beforeend', '<div style="position:sticky;bottom:0;z-index:3;display:flex;align-items:center;justify-content:center;gap:8px;padding:7px;background:rgba(2,6,23,.96);border-top:1px solid var(--border);">'
+        + '<button class="secondary" style="padding:4px 10px;" onclick="auditGoPage(-1)" ' + (_auditPage <= 1 ? 'disabled' : '') + '>上一页</button>'
+        + '<span style="font-size:12px;color:var(--text-muted);">第 <b style="color:var(--primary);">' + _auditPage + '</b> / ' + _auditTotalPages + ' 页</span>'
+        + '<button class="secondary" style="padding:4px 10px;" onclick="auditGoPage(1)" ' + (_auditPage >= _auditTotalPages ? 'disabled' : '') + '>下一页</button></div>');
+
+}
+
+function auditGoPage(delta) {
+    const next = _auditPage + delta;
+    if (next < 1 || next > _auditTotalPages) return;
+    _auditPage = next;
+    auditCurrentItem = null;
+    auditRefresh();
 }
 
 
@@ -6400,7 +6797,11 @@ async function auditSelect(i) {
 
     auditCurrentItem = it;
 
-    renderAuditQueue();
+    // 只切换选中态，不要销毁并重建整页卡片。重建会让 40 张缩略图全部重新请求，
+    // 再叠加 Clip 播放帧，浏览器主线程会在点卡片时瞬间卡死。
+    document.querySelectorAll('#auditQueue .audit-card').forEach(function (card, idx) {
+        card.classList.toggle('active', idx === i);
+    });
 
     await auditShowCard(it);
 
@@ -6724,7 +7125,12 @@ function auditNext() {
             }
         } catch (e) { /* 静默 */ }
     }
-    setInterval(function () { if (document.getElementById('aiJobProg')) aiJobPoll(); }, 2000);
+    setInterval(function () {
+        const main = document.getElementById('main-app');
+        const audit = document.getElementById('mod-audit');
+        if (!document.hidden && main && getComputedStyle(main).display !== 'none'
+            && audit && audit.classList.contains('active')) aiJobPoll();
+    }, 4000);
 // 一键融合：① 帧级 AI检测+场景分析 → ② Clip 级 VLM 判定
 function fusedProg(stage, pct, msg) {
     const box = document.getElementById('aiJobProg');
@@ -7144,7 +7550,7 @@ async function taskOvRefresh() {
     const rows = [];
     const seen = {};
     // 1) 抽帧 / 视频 / 向量化 / 打包（实时池，带 x/y 计数）
-    const kindOf = { video: '视频抽帧', extract: '视频抽帧', vectorize: '向量化索引', delivery: '数据打包', clip_judge: 'VLM场景综合判断', sign_detect: 'YOLO批量检测', sign_judge: 'VLM场景综合判断', import: '数据导入' };
+    const kindOf = { video: '视频抽帧', extract: '视频抽帧', vectorize: '向量化索引', delivery: '数据打包', clip_judge: 'VLM场景综合判断', sign_detect: 'YOLO批量检测', sign_judge: 'VLM场景综合判断', import: '数据导入', export: '数据导出' };
     Object.keys(pool || {}).forEach(function (k) {
         const v = pool[k] || {};
         if (!v.is_running) return;   // 已完成/已停止的不再展示（任务状态自动清除）
@@ -7243,7 +7649,10 @@ async function taskOvStopJob(projEnc) {
     catch (e) { alert('终止失败: ' + e.message); }
     taskOvRefresh();
 }
-setInterval(taskOvRefresh, 4000);
+setInterval(function () {
+    const main = document.getElementById('main-app');
+    if (!document.hidden && main && getComputedStyle(main).display !== 'none') taskOvRefresh();
+}, 8000);
 </script>
 
 <!-- ===== Clip 段级模型Benchmark评测（金标采集 + 人机逐维度自动对比）===== -->
@@ -7268,11 +7677,9 @@ async function clipLabelOpen() {
   // 过去是 40 页 × 100 条全量拉回来再在浏览器里 filter（4.66MB / 42 个请求），
   // 真正能标的只有判定过的那一部分；每段的完整详情在翻到它时才取。
   let q = [];
-  // ⚠️ 页数必须设上限：东南亚 has_vlm 有 21,025 段，原来会连打 40 页、攒 8,000 条队列
-  //    → 打开评测面板就把浏览器压死（2026-10-08 实测：点心跳不动、截图超时）。
-  //    评测一次看几百条足够，其余靠筛选。
-  const _BENCH_PAGES = 2;
-  for (let page = 1; page <= _BENCH_PAGES; page++) {
+  // Benchmark 只需要一个可操作的工作队列；全量 8,000 段会长时间占住主线程。
+  const _CL_QUEUE_MAX = 400;
+  for (let page = 1; page <= 40 && q.length < _CL_QUEUE_MAX; page++) {
     let d = null;
     try { d = await auditFetch('/api/clips/list?project=' + encodeURIComponent(currentProject) + '&has_vlm=1&mini=1&size=200&page=' + page); } catch (e) { break; }
     const items = (d && d.items) || [];
@@ -7281,7 +7688,7 @@ async function clipLabelOpen() {
     // 拿来做人机对比没有意义（打开证据链就是空的）——这正是"证据链打开没内容"的原因。
     const _old = items.filter(function (c) { return !c.v2; }).length;
     if (_old && !window._clOldSkipped) { window._clOldSkipped = _old; }
-    q = q.concat(items.filter(function (c) { return c.v2; }));
+    q = q.concat(items.filter(function (c) { return c.v2; })).slice(0, _CL_QUEUE_MAX);
     if (q.length >= ((d && d.total) || 0)) break;
   }
   _cl.queue = q; _cl.idx = 0; _cl.gt = {}; _cl.rejected = {}; _cl.model = {}; _cl.loadedFor = null; _cl.saved = false;

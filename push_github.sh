@@ -15,7 +15,7 @@
 set -euo pipefail
 
 PROD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${GITHUB_REPO:-/c/Users/zhouhuajian/Desktop/data_mining}"
+REPO="${GITHUB_REPO:-/c/Users/zhouhuajian/Desktop/ad_data_mining}"
 
 if [ ! -d "$REPO/.git" ]; then
   echo "❌ 找不到 git 仓库: $REPO" >&2
@@ -31,7 +31,29 @@ CORE_FILES=(
   settings.py sampling.py decision_engine.py tag_system.py
   dedup.py exporter.py benchmark_engine.py check_vlm_env.py
   storage.py nas_local.py
+  # 2026-12-07 补漏：下面几个是 app.py 直接 import 的生产模块，漏了 clone 下来起不来
+  meta_store.py gpu_manager.py
   AGENTS.md compress_projects.txt requirements.txt
+)
+
+# 文档目录（整份同步：换机器要照 docs 重建环境，不能漏）
+DOC_FILES=(
+  "docs/DEPLOY_NEW_MACHINE.md"
+  "docs/LAYOUT.md"
+  "docs/pipeline_throughput.md"
+  "docs/scale_plan_10m.md"
+  "docs/sign_detector_plan.md"
+  "docs/det_merge_plan.md"
+  "docs/clip_prompt_v3_trial.md"
+  "docs/scene_discovery_plan.md"
+  "docs/perf_timing_plan.md"
+  "MEMORY.md"
+)
+
+# ontology 本体（9 维标签定义，判定与前端都依赖，必须同步）
+ONTOLOGY_FILES=(
+  "ontology/__init__.py"
+  "ontology/scene.json"
 )
 # 生产脚本：本地 _xxx.py -> 仓库 xxx.py（下划线前缀是本地临时脚本的命名习惯）
 SCRIPT_MAP=(
@@ -66,20 +88,24 @@ SCRIPT_MAP=(
 cd "$REPO"
 echo "== 同步 $PROD -> $REPO =="
 changed=0
-for f in "${CORE_FILES[@]}"; do
-  if [ -f "$PROD/$f" ]; then
-    if [ ! -f "$f" ] || ! cmp -s "$PROD/$f" "$f"; then
-      cp "$PROD/$f" "$f"; echo "  更新 $f"; changed=1
-    fi
+# 子目录文件（docs/ ontology/）要先保证目标目录存在，否则 cp 会失败
+mkdir -p docs ontology
+
+copy_if_diff() {
+  local src="$1" dst="$2" label="${3:-}"
+  [ -f "$PROD/$src" ] || return 0
+  mkdir -p "$(dirname "$dst")"
+  if [ ! -f "$dst" ] || ! cmp -s "$PROD/$src" "$dst"; then
+    cp "$PROD/$src" "$dst"; echo "  更新 $dst${label:+（来自 $src）}"; changed=1
   fi
-done
+}
+
+for f in "${CORE_FILES[@]}"; do copy_if_diff "$f" "$f"; done
+for f in "${DOC_FILES[@]}"; do copy_if_diff "$f" "$f"; done
+for f in "${ONTOLOGY_FILES[@]}"; do copy_if_diff "$f" "$f"; done
 for m in "${SCRIPT_MAP[@]}"; do
   src="${m%%:*}"; dst="${m##*:}"
-  if [ -f "$PROD/$src" ]; then
-    if [ ! -f "$dst" ] || ! cmp -s "$PROD/$src" "$dst"; then
-      cp "$PROD/$src" "$dst"; echo "  更新 $dst（来自 $src）"; changed=1
-    fi
-  fi
+  copy_if_diff "$src" "$dst" "来自 $src"
 done
 
 if [ "$changed" -eq 0 ]; then
@@ -88,8 +114,10 @@ if [ "$changed" -eq 0 ]; then
   exit 0
 fi
 
-# 只暂存上面明确同步的文件（不用 -A）
-for f in "${CORE_FILES[@]}"; do [ -f "$f" ] && git add "$f"; done
+# 只暂存上面明确同步的文件（不用 -A：prod 里有上百个临时对照脚本，绝不能进仓库）
+for f in "${CORE_FILES[@]}" "${DOC_FILES[@]}" "${ONTOLOGY_FILES[@]}"; do
+  [ -f "$f" ] && git add "$f"
+done
 for m in "${SCRIPT_MAP[@]}"; do
   dst="${m##*:}"
   [ -f "$dst" ] && git add "$dst"
