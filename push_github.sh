@@ -34,6 +34,8 @@ CORE_FILES=(
   # 2026-12-07 补漏：下面几个是 app.py 直接 import 的生产模块，漏了 clone 下来起不来
   meta_store.py gpu_manager.py
   AGENTS.md compress_projects.txt requirements.txt
+  # 2026-12-08：服务器 pip freeze 全量导出（103 包），新机器可一条命令严格复现依赖
+  requirements.lock.txt
 )
 
 # 文档目录（整份同步：换机器要照 docs 重建环境，不能漏）

@@ -82,32 +82,95 @@ export HF_ENDPOINT=https://hf-mirror.com    # 国内镜像，按需
 
 ### 2.3 Python 环境
 
-服务器用**独立 venv 在 `/venv`**（不在项目目录内）：
+服务器用**独立 venv 在 `/venv`**（不是 `.venv` 也不算在项目目录内，systemd 直接引用 `/venv/bin/uvicorn`）：
 
 ```bash
 python3.8 -m venv /venv
 /venv/bin/pip install -U pip
 ```
 
-**必须装的包（版本已锁定，与生产一致）**：
+#### 2.3.1 必须装的包（按代码真实 import 反推，**缺一个服务就起不来**）
+
+**代码里 import 的第三方包（2026-12-08 全量 AST 扫描结果）**：
+
+```
+PIL(cv2) faiss fastapi imagehash numpy pandas pydantic sqlalchemy
+torch torchvision transformers ultralytics uvicorn
+```
+
+对应到 pip 包名 + 锁定版本：
 
 ```bash
 /venv/bin/pip install \
   torch==2.4.1 torchvision==0.19.1 \
   transformers==4.46.3 accelerate==1.0.1 bitsandbytes==0.45.5 \
   faiss-gpu==1.7.2 \
-  opencv-python==5.0.0.93 numpy==1.24.4 pillow==10.4.0 \
-  fastapi==0.124.4 uvicorn==0.33.0 SQLAlchemy==2.0.52 \
-  sentencepiece==0.2.0 ultralytics==8.4.130 \
-  open-clip-torch==2.32.0 timm==1.0.28 \
+  opencv-python==5.0.0.93 numpy==1.24.4 pandas==1.5.3 pillow==10.4.0 \
+  fastapi==0.124.4 uvicorn==0.33.0 SQLAlchemy==2.0.52 pydantic==2.10.6 \
+  python-multipart==0.0.20 \
+  sentencepiece==0.2.0 tokenizers==0.20.3 huggingface_hub==0.36.2 \
+  ultralytics==8.4.130 open_clip_torch==2.32.0 timm==1.0.28 \
+  ImageHash==4.3.2 \
   psycopg2-binary==2.9.10 clickhouse-driver==0.2.9
 ```
 
-> ⚠️ **torch 必须装 cu121 以上版本**（`--index-url https://download.pytorch.org/whl/cu121`），
-> 否则 `faiss-gpu` 和 bitsandbytes 跑不起来。
+**每个包为什么需要**（漏了会怎样）：
+
+| 包 | 用在哪 | 漏了会怎样 |
+|---|---|---|
+| `torch` / `torchvision` | 所有模型推理 | 全挂 |
+| `transformers` | SigLIP、Qwen2-VL 加载 | 向量化、判定全挂 |
+| `accelerate` | 7B 4bit 加载 | VLM 加载失败 |
+| `bitsandbytes` | 4bit 量化 | 显存不够，降到 2B 或 OOM |
+| `faiss-gpu` | 向量索引检索 | 语义搜索不可用 |
+| `opencv-python` | 抽帧、读图 | 抽帧全挂 |
+| `numpy==1.24.4` | 全局 | **必须 <2.0**，2.x 会与 torch 2.4.1 冲突 |
+| `pandas` | 统计分析、导出 | 面板统计报错 |
+| `pillow` | 图像处理 | 缩略图/导出失败 |
+| `fastapi` / `uvicorn` | Web 服务本体 | 服务起不来 |
+| `SQLAlchemy` | ORM（assets/projects/jobs） | 数据库全挂 |
+| `pydantic` | FastAPI 请求校验 | **服务启动即报错** |
+| `python-multipart` | 表单上传（含中文项目名） | 上传接口 500 |
+| `sentencepiece` | tokenizer | VLM 分词失败 |
+| `tokenizers` | HF tokenizer 底层 | 同上 |
+| `huggingface_hub` | 模型下载/缓存 | 首次加载模型失败 |
+| `ultralytics` | YOLO / YOLO-World | 检测全挂 |
+| `open-clip-torch` + `timm` | SigLIP 加载依赖 | 向量化失败 |
+| **`ImageHash`** | **`dedup.py` 帧去重（pHash）** | **向量化时 import 失败** |
+| `psycopg2-binary` | PG 驱动（当前未启用但代码会 import） | 切库时报错 |
+| `clickhouse-driver` | CH 驱动（同上） | 同上 |
+
+> ⚠️ **`ImageHash` 是最容易漏的一个** —— `dedup.py` 顶部 `import imagehash`，
+> 不做帧去重也得装，否则**整个 app 起不来**。
+
+#### 2.3.2 完整 pip freeze（严格复现用，100 个包）
+
+新机器如果要求**和现网完全一致**，别一个个装，直接用这份：
+
+```bash
+# 1) 在老服务器导出（已导出，见下）
+/venv/bin/pip freeze > requirements.lock.txt
+
+# 2) 新机器直接还原
+/venv/bin/pip install -r requirements.lock.txt
+```
+
+`requirements.lock.txt` 已同时提交到仓库根目录（见 `requirements.txt` / `requirements.lock.txt`）。
+核心 100 个包包含：`nvidia-*cu12`（CUDA runtime，随 torch 装）、`scikit-learn`、`scipy`、
+`matplotlib`、`onnx`、`polars`、`pyarrow`、`py-spy`（诊断）、`PyWavelets`（pHash DCT）等。
+
+> ⚠️ **`clip @ git+https://github.com/ultralytics/CLIP.git@a13192f8...`** 是 git 源安装，
+> 新机器需能访问 GitHub，或提前 `pip download` 成 wheel 带过去。
+
+#### 2.3.3 版本红线
+
+> ⚠️ **torch 必须装 cu121 版本**（`--index-url https://download.pytorch.org/whl/cu121`），
+> 否则 `faiss-gpu` 和 `bitsandbytes` 跑不起来。
 >
 > ⚠️ **transformers 必须锁 4.46.3**。升到 4.57+ 才能用 Qwen2.5-VL，但会影响 SigLIP/DINO 加载路径，
 > 属**高风险改动**（见 `AGENTS.md`「VLM 硬规则」）。新机器先按 4.46.3 装，跑通再考虑升级。
+>
+> ⚠️ **numpy 必须 1.24.4**，不能用 numpy 2.x（torch 2.4.1 与若干 C 扩展不兼容）。
 
 ### 2.4 目录结构（**必须严格照建**）
 
@@ -299,35 +362,116 @@ sleep 90 && curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8009/   # 
 
 ### 2.8 模型权重（**必须单独搬，不在 git 里**）
 
-从老服务器 `scp` 到新服务器 `/opt/ad_mining/`：
+> 以下清单为 2026-12-08 在服务器 `10.2.248.34` 上 `find` + `stat` 实测导出，**大小精确到字节**。
 
-| 文件 | 大小 | 作用 | 代码里怎么引用 |
+#### 2.8.1 生产必需（缺了平台功能残缺）
+
+| 文件 | 精确大小 | 作用 | 代码引用位置 |
 |---|---|---|---|
-| `yolov8x.pt` | 131 MB | **YOLO 主检测**（COCO 80 类） | 默认路径 |
-| `yolov8m-worldv2.pt` | 55 MB | **YOLO-World 开放词表** | `AD_YW_WEIGHTS` |
-| `tsr_sign.pt` | 22 MB | **闭集交通标志模型（生产）** | `AD_SIGN_MODEL` |
-| `traffic-signs.pt` | 50 MB | 交通牌备用权重 | |
-| `best.pt` | 50 MB | 细分类 | |
-| `lane_obj_v2.pt` | 521 MB | 车道目标 | |
+| `yolov8x.pt` | 130.5 MiB | **YOLO 主检测**（COCO 80 类，人/车/红绿灯） | `app.py:414` `YOLO_MODEL_NAME` |
+| `yolov8m-worldv2.pt` | 54.6 MiB | **YOLO-World 开放词表**（补充检出） | `app.py:5484` `AD_YW_WEIGHTS` |
+| `tsr_sign.pt` | 21.5 MiB | **闭集交通标志模型（生产版）** | `app.py:5545` `AD_SIGN_MODEL` |
+| `/opt/datasets/cls_runs/tsr_fine_cls/weights/best.pt` | 9.9 MiB | **牌面细分类**（限速/禁令/警告…） | `app.py:5606` `AD_FINE_MODEL` |
+| `/opt/datasets/cls_runs/digit_cls/weights/best.pt` | 9.8 MiB | **限速数字识别** | `app.py:5607` `AD_DIGIT_MODEL` |
 
-**另外两个权重不在项目目录**（`app.py` 里硬编码，**必须也搬**）：
+> ⚠️ **后两个不在 `/opt/ad_mining/` 下**，`app.py` 里是**绝对路径硬编码**。
+> 只搬项目目录里的 `*.pt` 会导致细分类静默失效（日志：`模型权重缺失`）。
 
-```
-/opt/datasets/cls_runs/tsr_fine_cls/weights/best.pt     ← 牌面细分类
-/opt/datasets/cls_runs/digit_cls/weights/best.pt        ← 数字识别
-```
+#### 2.8.2 可选 / 备用权重（不影响主链路，按需搬）
 
-**HF 缓存（29 GB）**：`Qwen/Qwen2-VL-7B-Instruct` 与 `google/siglip-so400m-patch14-384`。
-两种迁移方式：
-- **推荐**：新机器首次启动会自动从 HF 下载（需外网，约 29 GB）
-- 或直接 `rsync -av old:~/.cache/huggingface/ new:~/.cache/huggingface/`
+| 文件 | 精确大小 | 用途 |
+|---|---|---|
+| `lane_obj_v2.pt` | 520.8 MiB | 车道目标（最新版） |
+| `lane_obj_v1.pt` | 130.4 MiB | 车道目标（旧版） |
+| `traffic-signs.pt` | 49.6 MiB | 交通牌旧权重 |
+| `best.pt`（根目录） | 49.6 MiB | 早期细分类权重 |
+| `yolov8l-worldv2.pt` | 89.9 MiB | YW 大模型（未启用） |
+| `yolov8s-worldv2.pt` | 24.7 MiB | YW 小模型 |
+| `yolov8s-world.pt` | 1.8 MiB | YW v1 小模型 |
+| `yolov8x.onnx` | 260.4 MiB | ONNX 导出（加速用，未启用） |
+| `weights/yolo26n.pt` | — | 实验权重 |
+| `weights/clip/ViT-B-32.pt` | — | CLIP 备用 |
 
-**一键搬权重**（在老机器执行）：
+**一键搬生产必需（5 个文件，约 226 MiB）**：
 
 ```bash
-tar czf /tmp/weights.tar.gz -C /opt/ad_mining *.pt
-scp /tmp/weights.tar.gz new-host:/tmp/ && ssh new-host "tar xzf /tmp/weights.tar.gz -C /opt/ad_mining/"
+# 老机器执行
+cd /opt/ad_mining
+tar czf /tmp/weights_prod.tar.gz \
+    yolov8x.pt yolov8m-worldv2.pt tsr_sign.pt
+# 项目外的两个细分类权重单独打
+tar czf /tmp/weights_cls.tar.gz -C /opt/datasets/cls_runs \
+    tsr_fine_cls/weights/best.pt digit_cls/weights/best.pt
+
+scp /tmp/weights_prod.tar.gz /tmp/weights_cls.tar.gz new-host:/tmp/
+
+# 新机器执行
+mkdir -p /opt/ad_mining /opt/datasets/cls_runs
+tar xzf /tmp/weights_prod.tar.gz -C /opt/ad_mining/
+tar xzf /tmp/weights_cls.tar.gz  -C /opt/datasets/cls_runs/
 ```
+
+**一键搬全部权重**（含可选，约 1.2 GiB）：
+
+```bash
+tar czf /tmp/weights_all.tar.gz -C /opt/ad_mining *.pt *.onnx weights/
+```
+
+#### 2.8.3 🤗 HuggingFace 模型（**必须搬，最大头**）
+
+从 HF 自动下载的模型，共 **~30 GB**。按重要性排序：
+
+| 模型 | 体积 | 作用 | 必需？ |
+|---|---|---|---|
+| `Qwen/Qwen2-VL-7B-Instruct` | **16 GB** | **VLM 段级判定（7B，硬规则）** | ✅ 必需 |
+| `google/siglip-so400m-patch14-384` | **3.3 GB** | **SigLIP 向量化（1152 维）** | ✅ 必需 |
+| `Qwen/Qwen2-VL-2B-Instruct` | 4.2 GB | 2B 降级备胎（**不该用到**） | ❌ 可不搬 |
+| `IDEA-Research/grounding-dino-base` | 1.8 GB | DINO 检索（手动触发） | 可选 |
+| `IDEA-Research/grounding-dino-tiny` | 659 MB | DINO 小模型 | 可选 |
+| `openai/clip-vit-large-patch14` | 1.6 GB | CLIP 备用 | 可选 |
+| `facebook/sam-vit-base` | 358 MB | 分割 | 可选 |
+| `facebook/mask2former-swin-large-mapillary-vistas-semantic` | 826 MB | 语义分割 | 可选 |
+| `Qwen/Qwen2.5-VL-7B-Instruct-AWQ` | 16 MB | **仅 config 占位，权重未下** | 不用搬 |
+
+> ⚠️ **`Qwen2-VL-2B` 是"静默降级"的坑**：显存不足时加载链会跳到 2B。
+> 新机器**不建议**搬 2B —— 不留它，降级就会失败并报错，反而更容易发现问题。
+> 判是不是 7B：`/api/vlm_status` 的 `is_7b`，或日志 `[VLM] 实际规模: hidden=3584`（7B）/ `hidden=1536`（2B）。
+
+**三种迁移方式**（按网络条件选）：
+
+```bash
+# 方式 A（推荐，最快）：直接 rsync 整个 hub 缓存
+rsync -av --progress old-host:/root/.cache/huggingface/  new-host:/root/.cache/huggingface/
+
+# 方式 B：只搬必需的 2 个模型（约 19 GB，省一半）
+rsync -av --progress \
+  old-host:/root/.cache/huggingface/hub/models--Qwen--Qwen2-VL-7B-Instruct/ \
+  new-host:/root/.cache/huggingface/hub/models--Qwen--Qwen2-VL-7B-Instruct/
+rsync -av --progress \
+  old-host:/root/.cache/huggingface/hub/models--google--siglip-so400m-patch14-384/ \
+  new-host:/root/.cache/huggingface/hub/models--google--siglip-so400m-patch14-384/
+
+# 方式 C：新机器首次启动自动下载（需外网）
+export HF_ENDPOINT=https://hf-mirror.com     # 国内镜像
+systemctl restart ad_mining                  # 首次加载时自动拉取
+```
+
+> ⚠️ HF 缓存**必须完整搬 symlink 结构**。`hub/models--X/` 下是
+> `snapshots/<hash>/` 软链 → `blobs/<sha>`，用 `cp` 会解引用成多份、体积翻倍。
+> **一律用 `rsync -a`（保留软链）**，别用 `cp -r`。
+
+#### 2.8.4 权重总账
+
+| 类别 | 体积 | 能否重新下载 |
+|---|---|---|
+| 生产必需 `*.pt`（5 个） | 226 MiB | YOLO/YW 能，**TSR/细分类/数字是自训的，下不到** |
+| 可选 `*.pt` / `onnx` | ~950 MiB | 大多是公开权重 |
+| HF 必需（Qwen2-VL-7B + SigLIP） | **19.3 GB** | 能下 |
+| HF 可选（DINO/CLIP/SAM…） | ~5.3 GB | 能下 |
+
+> 🔴 **`tsr_sign.pt`、`tsr_fine_cls/best.pt`、`digit_cls/best.pt` 是自训权重，公网没有**
+> —— 这三个**丢了就只能重训**（训练数据在 `/opt/datasets/`，也需一并备份）。
+> **优先备份这三个。**
 
 ### 2.9 ⚠️ 内存：这台平台最大的坑
 
